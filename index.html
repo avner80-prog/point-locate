@@ -373,6 +373,8 @@ function startResult(shot) {
   resetZoom();
   $("result").classList.remove("big-map", "big-photo"); $("mapBig").textContent = "⤢ מפה";   // new photo: photo first
   show("result");
+  try { autoSunAnchor(shot); } catch (e) {}   // sun in the photo: fixes the heading with no taps
+  drawOverlay();
   initMap();
   const center = pixelRay(shot, shot.w / 2, shot.h / 2);
   const halfFov = Math.atan((Math.min(shot.w, shot.h) / 2) / ((Math.max(shot.w, shot.h) / 2) / Math.tan(FOV_LONG_DEG / 2 * D2R))) * R2D;
@@ -921,6 +923,51 @@ function projectDir(shot, az, el) {
   return u < -m * shot.w || vv < -m * shot.h || u > (1 + m) * shot.w || vv > (1 + m) * shot.h ? null : { u: Math.max(0, Math.min(shot.w, u)), v: Math.max(0, Math.min(shot.h, vv)) };
 }
 
+// ---- automatic sun anchor ----
+// Field test (v10, 15:08): the ☀ label had exactly the sun's height but sat ~17° to the side (compass error,
+// direction-dependent: -7° towards NW, +17° towards SW at the same spot -> magnetic interference). The tilt is
+// reliable, so we look for the brightest blob in a band at the sun's predicted height, anywhere across the photo.
+function detectSun(shot) {
+  const sun = sunPos(shot.t || Date.now(), shot.pos.lat, shot.pos.lon);
+  if (sun.el < 1) return null;
+  const f = focalPx(shot);
+  // predicted row of the sun: project with the photo's own heading so it lands horizontally near the middle
+  const p = projectDir({ ...shot, anchor: { off: angDiff(sun.az, bearingOf(mul(shot.R, [0, 0, -1]))) } }, sun.az, sun.el);
+  if (!p) return null;
+  const src = $("photo"), k = Math.max(1, Math.round(Math.max(src.width, src.height) / 480));
+  const w = Math.round(src.width / k), h = Math.round(src.height / k);
+  const cv = document.createElement("canvas"); cv.width = w; cv.height = h;
+  const g = cv.getContext("2d", { willReadFrequently: true }); g.drawImage(src, 0, 0, w, h);
+  const band = f * Math.tan(5 * D2R) / k, v0 = Math.max(0, Math.floor(p.v / k - band)), v1 = Math.min(h, Math.ceil(p.v / k + band));
+  if (v1 - v0 < 3) return null;
+  const px = g.getImageData(0, v0, w, v1 - v0).data, pts = [];
+  for (let y = 0; y < v1 - v0; y++) for (let x = 0; x < w; x++) {
+    const i = 4 * (y * w + x);
+    if (px[i] >= 250 && px[i + 1] >= 245 && px[i + 2] >= 225) pts.push([x, y + v0]);
+  }
+  if (pts.length < 4) return null;
+  // shrink onto the core of the brightest area (an over-exposed sky can be large, the sun is at its centre)
+  let cx = pts.reduce((s, q) => s + q[0], 0) / pts.length, cy = pts.reduce((s, q) => s + q[1], 0) / pts.length, near = pts;
+  const rad = f * Math.tan(2.5 * D2R) / k;
+  for (let it = 0; it < 4; it++) {
+    near = pts.filter(q => Math.hypot(q[0] - cx, q[1] - cy) < rad * (it < 2 ? 3 : 1));
+    if (!near.length) return null;
+    cx = near.reduce((s, q) => s + q[0], 0) / near.length; cy = near.reduce((s, q) => s + q[1], 0) / near.length;
+  }
+  if (near.length < 0.35 * pts.length) return null;   // bright spots all over (white walls, clouds): not sure
+  return { u: cx * k, v: cy * k, az: sun.az, el: sun.el };
+}
+function autoSunAnchor(sh) {
+  if (sh.anchor && sh.anchor.how !== "gyro") return;
+  const s = detectSun(sh);
+  if (!s) return;
+  const fixAbs = angDiff(s.az, pixelRay(sh, s.u, s.v).brg);
+  if (Math.abs(fixAbs) > 40) return;   // implausible: probably not the sun
+  sh.anchor = null;
+  setAnchorBrg(s.u, s.v, s.az, Infinity, "השמש", "sun-auto");
+  toast(`☀ זיהיתי את השמש. המצפן טעה ב-${Math.abs(fixAbs).toFixed(0)}°, תיקנתי. הכיוון נעול גם לצילומים הבאים`);
+}
+
 $("anchorBtn").onclick = () => {
   if (!state.shot) return;
   if (state.anchorStep) { state.anchorStep = null; $("anchorMark").style.display = state.shot.anchor ? "block" : "none"; hint("בוטל"); return; }
@@ -1190,7 +1237,7 @@ function drawCandPins() {
 }
 
 // ---------- field log: every shot is kept on the phone so it can be sent for analysis ----------
-const APP_VER = "10";
+const APP_VER = "11";
 const LOG_KEY = "pl_log_v1", LOG_MAX = 40;
 state.log = [];
 try { state.log = JSON.parse(localStorage.getItem(LOG_KEY) || "[]"); } catch (e) {}
