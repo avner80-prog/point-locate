@@ -841,7 +841,7 @@ function hint(t) { $("photoHintText").textContent = t; }
 function anchorTap(u, v) {
   const s = state.anchorStep;
   if (!s) return false;
-  if (s.kind === "label") { s.f.sun ? setAnchorBrg(u, v, s.f.az, Infinity, "השמש", "sun") : setAnchor(u, v, s.f.ll, s.f.name || s.f.type, "label"); return true; }
+  if (s.kind === "label") { s.f.sun ? setAnchorBrg(u, v, s.f.az, Infinity, s.f.name, s.f.key) : setAnchor(u, v, s.f.ll, s.f.name || s.f.type, "label"); return true; }
   if (s.kind === "photo") {
     state.anchorStep = { kind: "map", u, v };
     const m = $("anchorMark"); placeAt(m, u, v); m.style.display = "block"; m.classList.add("pending");
@@ -922,6 +922,34 @@ function sunPos(ms, lat, lon) {   // returns {az, el} in degrees (az from north,
   const az = Math.atan2(-Math.sin(H), Math.tan(dec) * Math.cos(la) - Math.sin(la) * Math.cos(H));
   return { az: (az * R2D + 360) % 360, el: el * R2D + (el > -0.01 ? 0.017 / Math.tan((el * R2D + 10.3 / (el * R2D + 5.11)) * D2R) : 0) };
 }
+// equatorial (ra, dec in radians) -> horizontal {az, el} in degrees, no refraction
+function raDecToHoriz(d, lat, lon, ra, dec) {
+  const gmst = ((18.697374558 + 24.06570982441908 * d) % 24 + 24) % 24;
+  const H = gmst * 15 * D2R + lon * D2R - ra, la = lat * D2R;
+  const el = Math.asin(Math.sin(la) * Math.sin(dec) + Math.cos(la) * Math.cos(dec) * Math.cos(H));
+  const az = Math.atan2(-Math.sin(H), Math.tan(dec) * Math.cos(la) - Math.sin(la) * Math.cos(H));
+  return { az: (az * R2D + 360) % 360, el: el * R2D };
+}
+const refract = el => el > -1 ? 0.017 / Math.tan((el + 10.3 / (el + 5.11)) * D2R) : 0;
+// the moon (Astronomical Almanac low-precision series, ~0.3°), corrected for parallax (up to 1°) and refraction.
+// Lets the same automatic anchor work in the evening / at night.
+function moonPos(ms, lat, lon) {
+  const d = (ms - 946728000000) / 864e5, T = d / 36525, s = x => Math.sin(x * D2R), c = x => Math.cos(x * D2R);
+  const lam = (218.32 + 481267.881 * T + 6.29 * s(135.0 + 477198.87 * T) - 1.27 * s(259.3 - 413335.36 * T) + 0.66 * s(235.7 + 890534.22 * T)
+    + 0.21 * s(269.9 + 954397.74 * T) - 0.19 * s(357.5 + 35999.05 * T) - 0.11 * s(186.5 + 966404.03 * T)) * D2R;
+  const bet = (5.13 * s(93.3 + 483202.02 * T) + 0.28 * s(228.2 + 960400.89 * T) - 0.28 * s(318.3 + 6003.15 * T) - 0.17 * s(217.6 - 407332.21 * T)) * D2R;
+  const par = 0.9508 + 0.0518 * c(135.0 + 477198.87 * T) + 0.0095 * c(259.3 - 413335.36 * T) + 0.0078 * c(235.7 + 890534.22 * T) + 0.0028 * c(269.9 + 954397.74 * T);
+  const e = 23.439 * D2R;
+  const ra = Math.atan2(Math.sin(lam) * Math.cos(e) - Math.tan(bet) * Math.sin(e), Math.cos(lam));
+  const dec = Math.asin(Math.sin(bet) * Math.cos(e) + Math.cos(bet) * Math.sin(e) * Math.sin(lam));
+  const h = raDecToHoriz(d, lat, lon, ra, dec);
+  const el = h.el - par * Math.cos(h.el * D2R);   // seen from the surface, not the earth's centre
+  return { az: h.az, el: el + refract(el) };
+}
+// sky objects whose direction is known exactly: usable as heading anchors
+function skyBodies(ms, lat, lon) {
+  return [{ key: "sun", name: "השמש", icon: "☀", ...sunPos(ms, lat, lon) }, { key: "moon", name: "הירח", icon: "🌙", ...moonPos(ms, lat, lon) }];
+}
 // where a direction (az, el) appears in the photo
 function projectDir(shot, az, el) {
   const rb = (az - shotOff(shot)) * D2R, e = el * D2R;
@@ -938,8 +966,7 @@ function projectDir(shot, az, el) {
 // direction-dependent: -7° towards NW, +17° towards SW at the same spot -> magnetic interference). The tilt is
 // reliable, so we look for the brightest blob in a band at the sun's predicted height, anywhere across the photo.
 const SUN_CENTER_MAX_DEG = 4;
-function detectSun(shot) {
-  const sun = sunPos(shot.t || Date.now(), shot.pos.lat, shot.pos.lon);
+function detectSun(shot, sun) {
   if (sun.el < 1) return null;
   const f = focalPx(shot);
   // predicted row of the sun: project with the photo's own heading so it lands horizontally near the middle
@@ -952,11 +979,16 @@ function detectSun(shot) {
   const band = f * Math.tan(5 * D2R) / k, v0 = Math.max(0, Math.floor(p.v / k - band)), v1 = Math.min(h, Math.ceil(p.v / k + band));
   if (v1 - v0 < 3) return null;
   const px = g.getImageData(0, v0, w, v1 - v0).data, pts = [];
+  // brightest pixels in the band: the sun is saturated; the moon may not be (exposure), so the threshold follows the band's maximum
+  let mx = 0;
+  for (let i = 0; i < px.length; i += 4) mx = Math.max(mx, Math.min(px[i], px[i + 1], px[i + 2]));
+  const thr = sun.key === "moon" ? Math.max(170, mx - 15) : 225;
+  if (mx < thr) return null;
   for (let y = 0; y < v1 - v0; y++) for (let x = 0; x < w; x++) {
     const i = 4 * (y * w + x);
-    if (px[i] >= 250 && px[i + 1] >= 245 && px[i + 2] >= 225) pts.push([x, y + v0]);
+    if (sun.key === "moon" ? Math.min(px[i], px[i + 1], px[i + 2]) >= thr : px[i] >= 250 && px[i + 1] >= 245 && px[i + 2] >= 225) pts.push([x, y + v0]);
   }
-  if (pts.length < 4) return null;
+  if (pts.length < (sun.key === "moon" ? 2 : 4)) return null;
   // shrink onto the core of the brightest area (an over-exposed sky can be large, the sun is at its centre)
   let cx = pts.reduce((s, q) => s + q[0], 0) / pts.length, cy = pts.reduce((s, q) => s + q[1], 0) / pts.length, near = pts;
   const rad = f * Math.tan(2.5 * D2R) / k;
@@ -970,8 +1002,10 @@ function detectSun(shot) {
 }
 function autoSunAnchor(sh) {
   if (sh.anchor && sh.anchor.how !== "carry") return;
-  const s = detectSun(sh);
+  let s = null, body = null;
+  for (const b of skyBodies(sh.t || Date.now(), sh.pos.lat, sh.pos.lon)) { s = detectSun(sh, b); if (s) { body = b; break; } }
   if (!s) return;
+  const nm = body.name, ic = body.icon;
   const fixAbs = angDiff(s.az, pixelRay(sh, s.u, s.v).brg);
   if (Math.abs(fixAbs) > 40) return;   // implausible: probably not the sun
   // Field test (v11): a sun near the edge of the frame gave a heading 4-6° off - the angle of an off-centre
@@ -980,14 +1014,14 @@ function autoSunAnchor(sh) {
   const f = focalPx(sh), offC = Math.atan(Math.abs(s.u - sh.w / 2) / f) * R2D;   // sideways offset is what biases the heading
   if (offC > SUN_CENTER_MAX_DEG) {
     placeAt($("anchorMark"), s.u, s.v); $("anchorMark").style.display = "block"; $("anchorMark").classList.add("pending");
-    hint("☀ השמש רחוקה מהמרכז. לנעילה מדויקת צלם שוב עם השמש בצלב");
-    toast("זיהיתי את השמש, אבל היא רחוקה מהמרכז. צלם שוב כשהשמש בצלב שבאמצע המסך.");
-    ensureLog(sh); sh.log.sunSeen = { u: Math.round(s.u), v: Math.round(s.v), az: r1(s.az), el: r1(s.el), offC: r1(offC), rawBrg: r1(pixelRay(sh, s.u, s.v).rawBrg) }; markDirty(sh.log); saveLog();
+    hint(`${ic} ${nm} רחוק/ה מהמרכז. לנעילה מדויקת צלם שוב כש${nm} בצלב`);
+    toast(`זיהיתי את ${nm}, אבל רחוק מהמרכז. צלם שוב כש${nm} בצלב שבאמצע המסך.`);
+    ensureLog(sh); sh.log.sunSeen = { body: body.key, u: Math.round(s.u), v: Math.round(s.v), az: r1(s.az), el: r1(s.el), offC: r1(offC), rawBrg: r1(pixelRay(sh, s.u, s.v).rawBrg) }; markDirty(sh.log); saveLog();
     return;
   }
   sh.anchor = null;
-  setAnchorBrg(s.u, s.v, s.az, Infinity, "השמש", "sun-auto");
-  toast(`☀ זיהיתי את השמש. המצפן טעה ב-${Math.abs(fixAbs).toFixed(0)}°, תיקנתי. הכיוון נעול גם לצילומים הבאים`);
+  setAnchorBrg(s.u, s.v, s.az, Infinity, nm, body.key + "-auto");
+  toast(`${ic} זיהיתי את ${nm}. המצפן טעה ב-${Math.abs(fixAbs).toFixed(0)}°, תיקנתי. הכיוון נעול גם לצילומים הבאים`);
 }
 
 $("anchorBtn").onclick = () => {
@@ -1013,10 +1047,10 @@ function drawOverlay() {
   const box = $("overlay"); box.innerHTML = "";
   const sh = state.shot;
   if (!sh || !state.showLabels) return;
-  const sun = sunPos(sh.t || Date.now(), sh.pos.lat, sh.pos.lon);
-  if (sun.el > -1) {
-    const p = projectDir(sh, sun.az, sun.el);
-    if (p) addLabel(p, "☀ השמש", { sun: true, az: sun.az, el: sun.el }, "sun");
+  for (const b of skyBodies(sh.t || Date.now(), sh.pos.lat, sh.pos.lon)) {
+    if (b.el <= -1) continue;
+    const p = projectDir(sh, b.az, b.el);
+    if (p) addLabel(p, `${b.icon} ${b.name}`, { sun: true, name: b.name, key: b.key, az: b.az, el: b.el }, "sun");
   }
   if (!state.feats) return;
   const cand = state.feats.filter(f => isDistinct(f) && f.d >= 150 && f.d <= SEARCH_M);
@@ -1041,7 +1075,7 @@ function addLabel(p, text, f, cls) {
   b.onclick = ev => {
     ev.stopPropagation();
     state.anchorStep = { kind: "label", f };
-    hint(f.sun ? "הקש על מרכז השמש בתמונה" : `הקש איפה "${text.slice(0, 20)}" באמת נמצא בתמונה (הבסיס)`);
+    hint(f.sun ? `הקש על מרכז ${f.name} בתמונה` : `הקש איפה "${text.slice(0, 20)}" באמת נמצא בתמונה (הבסיס)`);
   };
   $("overlay").appendChild(b);
 }
@@ -1259,7 +1293,7 @@ function drawCandPins() {
 }
 
 // ---------- field log: every shot is kept on the phone so it can be sent for analysis ----------
-const APP_VER = "13";
+const APP_VER = "14";
 const LOG_KEY = "pl_log_v1", LOG_MAX = 40;
 state.log = [];
 try { state.log = JSON.parse(localStorage.getItem(LOG_KEY) || "[]"); } catch (e) {}
