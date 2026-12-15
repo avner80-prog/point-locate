@@ -651,7 +651,7 @@ function drawCandPins() {
 }
 
 // ---------- field log: every shot is kept on the phone so it can be sent for analysis ----------
-const APP_VER = "2";
+const APP_VER = "3";
 const LOG_KEY = "pl_log_v1", LOG_MAX = 40;
 state.log = [];
 try { state.log = JSON.parse(localStorage.getItem(LOG_KEY) || "[]"); } catch (e) {}
@@ -673,7 +673,7 @@ function logTap(u, v, ray) {
   const sh = state.shot;
   if (!sh.log) {
     const c = pixelRay(sh, sh.w / 2, sh.h / 2);
-    sh.log = { t: new Date().toISOString(), ver: APP_VER, sim: !!sh.sim, pos: { lat: r6(sh.pos.lat), lon: r6(sh.pos.lon), acc: Math.round(sh.pos.acc || 0) },
+    sh.log = { id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6), t: new Date().toISOString(), ver: APP_VER, sim: !!sh.sim, pos: { lat: r6(sh.pos.lat), lon: r6(sh.pos.lon), acc: Math.round(sh.pos.acc || 0) },
       img: { w: sh.w, h: sh.h }, centerBrg: r1(c.brg), centerElev: r1(c.elev), calib: r1(calibOffset()), oriSamples: sh.oriSamples || null, thumb: thumbOf($("photo")) };
     state.log.push(sh.log);
     if (state.log.length > LOG_MAX) state.log.shift();
@@ -681,6 +681,7 @@ function logTap(u, v, ray) {
   sh.log.tap = { u: Math.round(u), v: Math.round(v), brg: r1(ray.brg), elev: r1(ray.elev) };
   sh.log.cands = state.cands.map(c => ({ name: c.name, type: c.type, lat: r6(c.ll[0]), lon: r6(c.ll[1]), d: Math.round(c.d), b: r1(c.b), k: c.k, off: c.off, score: +c.score.toFixed(3) }));
   sh.log.chosen = null; sh.log.confirmed = false;
+  markDirty(sh.log);
   saveLog();
 }
 function logChoice(c, confirmed) {
@@ -689,6 +690,7 @@ function logChoice(c, confirmed) {
   L_.chosen = { name: c.name, type: c.type, lat: r6(c.ll[0]), lon: r6(c.ll[1]), d: Math.round(c.d), b: r1(c.b), rank: state.cands.indexOf(c) + 1 || null, viaMap: !!c.viaMap,
     tapLat: c.tapLL ? r6(c.tapLL[0]) : undefined, tapLon: c.tapLL ? r6(c.tapLL[1]) : undefined };
   if (confirmed) L_.confirmed = true;
+  markDirty(L_);
   saveLog();
 }
 async function shareLog() {
@@ -702,16 +704,39 @@ async function shareLog() {
   const a = document.createElement("a"); a.href = URL.createObjectURL(file); a.download = name; document.body.appendChild(a); a.click(); a.remove();
   toast("היומן נשמר בהורדות");
 }
+// ---------- automatic upload: each shot is posted to the owner's Google Form (responses land in their Google Sheet) ----------
+// A Google Form accepts anonymous submissions from any site, so no sign-in is needed on the phone.
+const FORM = { url: "https://docs.google.com/forms/d/e/1FAIpQLSdLgZPbelSB4IfoV0zaakPRCsQ8F8mpvdCl-aBTVnvaoigQEg/formResponse", field: "entry.1315934874" };
+let sendTimer = null;
+function markDirty(entry) { entry.dirty = true; clearTimeout(sendTimer); sendTimer = setTimeout(flushSends, 4000); }
+function flushSends() {
+  if (!FORM.url || !FORM.field) return;
+  let n = 0;
+  for (const e of state.log) {
+    if (!e.dirty) continue;
+    const { dirty, sentAt, ...clean } = e;
+    const body = new URLSearchParams({ [FORM.field]: JSON.stringify({ ...clean, ua: navigator.userAgent, fovLongDeg: FOV_LONG_DEG }) });
+    let ok = false;
+    try { ok = navigator.sendBeacon(FORM.url, body); } catch (err) {}
+    if (!ok) { try { fetch(FORM.url, { method: "POST", mode: "no-cors", body, keepalive: true }); ok = true; } catch (err) {} }
+    if (ok) { e.dirty = false; e.sentAt = Date.now(); n++; }
+  }
+  if (n) saveLog();
+}
+document.addEventListener("visibilitychange", () => { if (document.visibilityState === "hidden") flushSends(); });
+window.addEventListener("online", flushSends);
+
 function clearLog() { if (confirm("למחוק את כל היומן מהטלפון?")) { state.log = []; saveLog(); } }
 function updateLogUi() {
-  const n = state.log.length;
-  $("logCount").textContent = n ? `ביומן: ${n} צילומים` : "היומן ריק";
+  const n = state.log.length, sent = state.log.filter(e => e.sentAt && !e.dirty).length;
+  $("logCount").textContent = !n ? "היומן ריק" : FORM.url ? `ביומן: ${n} צילומים · ${sent} נשלחו אוטומטית` : `ביומן: ${n} צילומים`;
   $("logShare").disabled = !n; $("logClear").style.display = n ? "" : "none";
   $("logShare2").textContent = `שלח יומן (${n})`;
 }
 $("logShare").onclick = shareLog; $("logShare2").onclick = shareLog; $("logClear").onclick = clearLog;
 $("ver").textContent = "גרסה " + APP_VER;
 updateLogUi();
+flushSends();   // anything left unsent from a previous session (e.g. no signal)
 
 function toast(msg) { const t = $("toast"); t.textContent = msg; t.style.display = "block"; clearTimeout(toast.h); toast.h = setTimeout(() => t.style.display = "none", 2600); }
 
