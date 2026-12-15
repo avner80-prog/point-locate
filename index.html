@@ -53,6 +53,7 @@
   .lm i{position:absolute;left:-5px;top:-5px;width:10px;height:10px;border-radius:50%;background:#ffd23f;box-shadow:0 0 0 2px #000a}
   .lm span{position:absolute;left:-60px;bottom:8px;width:120px;text-align:center;font-size:11px;line-height:1.2;color:#fff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .lm span{background:#000b;border-radius:6px;padding:2px 4px;width:auto;max-width:120px;left:50%;transform:translateX(-50%)}
+  .lm.sun i{background:#ff8a00;width:14px;height:14px;left:-7px;top:-7px}
   #anchorMark{position:absolute;display:none;pointer-events:none;transform-origin:0 0;width:0;height:0;overflow:visible;font-size:0}
   #anchorMark::before{content:"⚓";position:absolute;left:-12px;top:-12px;width:24px;height:24px;border-radius:50%;background:#2fbf71;color:#fff;font-size:14px;line-height:24px;text-align:center;box-shadow:0 0 0 2px #000a}
   #anchorMark.pending::before{background:#ffb020}
@@ -114,6 +115,7 @@
     <span class="chip" id="chipHdg">כיוון: ממתין</span>
     <span class="chip" id="chipMap">מפה: ממתין</span>
     <span class="chip" id="chipCal" style="display:none"></span>
+    <span class="chip" id="chipAnc" style="display:none"></span>
   </div>
   <div id="crosshair"></div>
   <button id="shoot" aria-label="צלם"></button>
@@ -179,7 +181,7 @@ const SEARCH_M = 3000;        // how far to look for candidates
 const SIGMA_DEG = 5;          // expected compass error, used for ranking
 const MAX_DEV_DEG = 15;
 
-const state = { pos: null, orient: [], calib: null, shot: null, feats: null, cands: [], sel: null, map: null, layers: {} };
+const state = { pos: null, orient: [], orientRel: [], sess: null, calib: null, shot: null, feats: null, cands: [], sel: null, map: null, layers: {} };
 
 // ---------- orientation math (W3C deviceorientation: Rz(alpha)·Rx(beta)·Ry(gamma), earth frame x=E y=N z=up) ----------
 function rotFromEuler(a, b, g) {
@@ -197,10 +199,10 @@ const bearingOf = v => (Math.atan2(v[0], v[1]) * R2D + 360) % 360;
 const elevOf = v => Math.asin(Math.max(-1, Math.min(1, norm(v)[2]))) * R2D;
 
 // average the last ~0.8 s of orientation into one rotation (smooths compass jitter)
-function averagedRotation() {
+function averagedRotation(list = state.orient) {
   const now = performance.now();
-  const recent = state.orient.filter(o => now - o.t < 800);
-  const use = recent.length ? recent : state.orient.slice(-1);
+  const recent = list.filter(o => now - o.t < 800);
+  const use = recent.length ? recent : list.slice(-1);
   if (!use.length) return null;
   let f = [0, 0, 0], u = [0, 0, 0];
   for (const o of use) {
@@ -301,6 +303,13 @@ $("startBtn").onclick = async () => {
   };
   if ("ondeviceorientationabsolute" in window) window.addEventListener("deviceorientationabsolute", onOri);
   else window.addEventListener("deviceorientation", e => { if (e.absolute) onOri(e); });
+  // gyro-only orientation (Chrome: plain "deviceorientation" is relative = gyroscope + gravity, no magnetometer).
+  // It has an arbitrary north but does not jump with nearby metal, so it carries an anchor from one photo to the next.
+  window.addEventListener("deviceorientation", e => {
+    if (e.absolute || e.alpha == null) return;
+    state.orientRel.push({ t: performance.now(), R: rotFromEuler(e.alpha, e.beta, e.gamma) });
+    if (state.orientRel.length > 120) state.orientRel.shift();
+  });
   setTimeout(() => { if (!state.orient.length) { $("chipHdg").textContent = "אין מצפן"; $("chipHdg").className = "chip bad"; } }, 2500);
   updateCalibChip();
   show("cam");
@@ -328,7 +337,7 @@ $("shoot").onclick = () => {
   c.width = v.videoWidth; c.height = v.videoHeight;
   c.getContext("2d").drawImage(v, 0, 0);
   const oriSamples = state.orient.filter(o => performance.now() - o.t < 800).length;
-  startResult({ R, pos: { ...state.pos }, w: c.width, h: c.height, oriSamples });
+  startResult({ R, Rrel: averagedRotation(state.orientRel), t: Date.now(), pos: { ...state.pos }, w: c.width, h: c.height, oriSamples });
 };
 $("back").onclick = () => { state.shot = null; show(new URLSearchParams(location.search).has("sim") ? "sim" : "cam"); };
 
@@ -359,6 +368,8 @@ function startResult(shot) {
   state.shot = shot; state.feats = null; state.cands = []; state.sel = null; state.tap = null; state.anchorStep = null;
   $("tapMark").style.display = "none"; $("anchorMark").style.display = "none"; $("overlay").innerHTML = ""; $("anchorBtn").classList.remove("on"); $("cands").innerHTML = ""; $("detail").style.display = "none";
   $("photoHintText").textContent = "הגדל באצבעות, ואז הקש על המטרה";
+  applySession(shot);   // heading from an anchor set in an earlier photo, carried by the gyro
+  if (shot.anchor) $("photoHintText").textContent = `הכיוון נעול לפי ${shot.anchor.name || "העוגן"}. הקש על המטרה`;
   resetZoom();
   $("result").classList.remove("big-map", "big-photo"); $("mapBig").textContent = "⤢ מפה";   // new photo: photo first
   show("result");
@@ -824,7 +835,7 @@ function hint(t) { $("photoHintText").textContent = t; }
 function anchorTap(u, v) {
   const s = state.anchorStep;
   if (!s) return false;
-  if (s.kind === "label") { setAnchor(u, v, s.f.ll, s.f.name || s.f.type, "label"); return true; }
+  if (s.kind === "label") { s.f.sun ? setAnchorBrg(u, v, s.f.az, Infinity, "השמש", "sun") : setAnchor(u, v, s.f.ll, s.f.name || s.f.type, "label"); return true; }
   if (s.kind === "photo") {
     state.anchorStep = { kind: "map", u, v };
     const m = $("anchorMark"); placeAt(m, u, v); m.style.display = "block"; m.classList.add("pending");
@@ -837,13 +848,19 @@ function anchorTap(u, v) {
 }
 function setAnchor(u, v, ll, name, how) {
   const sh = state.shot, me = [sh.pos.lat, sh.pos.lon], d = dist(me, ll);
+  if (d < 120) { state.anchorStep = null; toast("העוגן קרוב מדי (פחות מ-120 מ'), טעות ה-GPS תעקם את הכיוון. בחר משהו רחוק יותר."); hint("הקש על המטרה"); $("anchorMark").style.display = sh.anchor ? "block" : "none"; return; }
+  setAnchorBrg(u, v, brg(me, ll), d, name, how, ll);
+}
+// trueBrg = the real compass direction of the thing tapped at pixel (u,v)
+function setAnchorBrg(u, v, trueBrg, d, name, how, ll) {
+  const sh = state.shot;
   state.anchorStep = null;
-  if (d < 120) { toast("העוגן קרוב מדי (פחות מ-120 מ'), טעות ה-GPS תעקם את הכיוון. בחר משהו רחוק יותר."); hint("הקש על המטרה"); $("anchorMark").style.display = "none"; return; }
-  const raw = pixelRay(sh, u, v).rawBrg, off = angDiff(brg(me, ll), raw);
+  const raw = pixelRay(sh, u, v).rawBrg, off = angDiff(trueBrg, raw);
   const fix = angDiff(off, shotOff(sh));
-  sh.anchor = { u, v, lat: r6(ll[0]), lon: r6(ll[1]), d: Math.round(d), name, how, off: +off.toFixed(2), fix: +fix.toFixed(1) };
+  sh.anchor = { u, v, lat: ll ? r6(ll[0]) : null, lon: ll ? r6(ll[1]) : null, d: isFinite(d) ? Math.round(d) : null, name, how, off: +off.toFixed(2), fix: +fix.toFixed(1) };
   const m = $("anchorMark"); placeAt(m, u, v); m.style.display = "block"; m.classList.remove("pending");
-  // also teaches the compass calibration for the next photos (far anchors only: GPS error)
+  startSession(sh, name, how);
+  // also teaches the compass calibration (far anchors only: GPS error)
   if (d >= 250) addCalibSample(off);
   if (sh.log) { sh.log.anchor = sh.anchor; markDirty(sh.log); saveLog(); }
   drawOverlay();
@@ -852,23 +869,88 @@ function setAnchor(u, v, ll, name, how) {
   toast(`עוגן: ${name || "נקודה במפה"} · תיקון כיוון ${fix > 0 ? "+" : ""}${fix.toFixed(1)}°`);
   $("anchorBtn").classList.add("on");
 }
+// ---- carrying an anchor to the next photos with the gyroscope ----
+// The gyro frame has an arbitrary north, but it shares "up" with the earth frame, so the two differ by one
+// turn about the vertical (phi). An anchored photo tells us phi; later photos get their heading as
+// gyro heading + phi, independent of the magnetic compass. Gyro drift is small over minutes; we stop after SESS_MAX.
+const SESS_MAX_MS = 15 * 60e3, HV = [0, 1, -1];   // HV: a device direction that is never vertical in normal use
+function startSession(sh, name, how) {
+  if (!sh.Rrel || how === "gyro") return;
+  const trueB = bearingOf(mul(sh.R, HV)) + sh.anchor.off, relB = bearingOf(mul(sh.Rrel, HV));
+  state.sess = { phi: angDiff(trueB, relB), t: Date.now(), name, how, pos: [sh.pos.lat, sh.pos.lon] };
+  updateSessChip();
+}
+function sessFresh(pos) {
+  const s = state.sess;
+  return s && Date.now() - s.t < SESS_MAX_MS && dist(s.pos, [pos.lat, pos.lon]) < 300;
+}
+function applySession(sh) {
+  if (sh.anchor || !sh.Rrel || !sessFresh(sh.pos)) return;
+  const s = state.sess, trueB = bearingOf(mul(sh.Rrel, HV)) + s.phi;
+  sh.anchor = { how: "gyro", name: s.name, from: s.how, ageS: Math.round((Date.now() - s.t) / 1000), off: +angDiff(trueB, bearingOf(mul(sh.R, HV))).toFixed(2), fix: 0 };
+  sh.anchor.fix = +angDiff(sh.anchor.off, calibOffset()).toFixed(1);
+  $("anchorBtn").classList.add("on");
+}
+function updateSessChip() {
+  const ch = $("chipAnc");
+  if (state.sess && Date.now() - state.sess.t < SESS_MAX_MS) { ch.style.display = ""; ch.className = "chip ok"; ch.textContent = `⚓ נעול לפי ${state.sess.name || "עוגן"} · ${Math.round((Date.now() - state.sess.t) / 60000)} דק'`; }
+  else ch.style.display = "none";
+}
+setInterval(updateSessChip, 20000);
+
+// ---- the sun: its direction is known exactly from the time and place ----
+function sunPos(ms, lat, lon) {   // returns {az, el} in degrees (az from north, clockwise); ~0.1° accuracy
+  const d = (ms - 946728000000) / 864e5;   // days since J2000.0
+  const g = (357.529 + 0.98560028 * d) * D2R, q = 280.459 + 0.98564736 * d;
+  const L = (q + 1.915 * Math.sin(g) + 0.020 * Math.sin(2 * g)) * D2R, e = (23.439 - 0.00000036 * d) * D2R;
+  const ra = Math.atan2(Math.cos(e) * Math.sin(L), Math.cos(L)), dec = Math.asin(Math.sin(e) * Math.sin(L));
+  const gmst = ((18.697374558 + 24.06570982441908 * d) % 24 + 24) % 24;
+  const H = gmst * 15 * D2R + lon * D2R - ra, la = lat * D2R;
+  const el = Math.asin(Math.sin(la) * Math.sin(dec) + Math.cos(la) * Math.cos(dec) * Math.cos(H));
+  const az = Math.atan2(-Math.sin(H), Math.tan(dec) * Math.cos(la) - Math.sin(la) * Math.cos(H));
+  return { az: (az * R2D + 360) % 360, el: el * R2D + (el > -0.01 ? 0.017 / Math.tan((el * R2D + 10.3 / (el * R2D + 5.11)) * D2R) : 0) };
+}
+// where a direction (az, el) appears in the photo
+function projectDir(shot, az, el) {
+  const rb = (az - shotOff(shot)) * D2R, e = el * D2R;
+  const v = [Math.sin(rb) * Math.cos(e), Math.cos(rb) * Math.cos(e), Math.sin(e)];
+  const R = shot.R, dev = [0, 1, 2].map(j => R[0][j] * v[0] + R[1][j] * v[1] + R[2][j] * v[2]);
+  if (dev[2] > -0.05) return null;
+  const f = focalPx(shot), u = shot.w / 2 + f * dev[0] / -dev[2], vv = shot.h / 2 - f * dev[1] / -dev[2];
+  const m = 0.15;   // allow a margin: the compass can be 10° off
+  return u < -m * shot.w || vv < -m * shot.h || u > (1 + m) * shot.w || vv > (1 + m) * shot.h ? null : { u: Math.max(0, Math.min(shot.w, u)), v: Math.max(0, Math.min(shot.h, vv)) };
+}
+
 $("anchorBtn").onclick = () => {
   if (!state.shot) return;
   if (state.anchorStep) { state.anchorStep = null; $("anchorMark").style.display = state.shot.anchor ? "block" : "none"; hint("בוטל"); return; }
   state.anchorStep = { kind: "photo" };
-  hint("עוגן: הקש בתמונה על משהו שתזהה גם במפה, או על תווית");
-  toast("הקש בתמונה על משהו שתזהה גם במפה (בית בודד, עיקול בדרך, עץ, עמוד). או הקש על אחת התוויות.");
+  hint("עוגן: הקש בתמונה על משהו בולט שתזהה גם במפה");
+  toast("הקש בתמונה על משהו בולט שתזהה גם בלוויין (בית בודד, עיקול בדרך, עמוד, עץ בודד). אפשר גם תווית צהובה או ☀.");
 };
 $("lblBtn").onclick = () => { state.showLabels = !state.showLabels; $("lblBtn").classList.toggle("on", state.showLabels); drawOverlay(); };
 state.showLabels = true;
 
-// mapped landmarks drawn where they should appear in the photo (with the current heading)
-function overlayHeight(f) { return ["tower", "water_tower", "mast"].includes(f.t.man_made) ? 15 : f.t.natural === "peak" ? 0 : f.poly ? 5 : 4; }
+// mapped landmarks drawn where they should appear in the photo (with the current heading).
+// Field test (v9): labels of family houses / a school were useless as anchors in a dense village - you cannot
+// tell which house it is. Only things that stand out in a photo are offered: minarets, towers, masts, peaks.
+const TALL = ["tower", "water_tower", "mast", "minaret", "chimney", "communications_tower", "antenna", "silo"];
+function isDistinct(f) {
+  const t = f.t;
+  return t.amenity === "place_of_worship" || TALL.includes(t.man_made) || t.natural === "peak" || t.building === "mosque" || t.building === "church" || t.building === "minaret";
+}
+function overlayHeight(f) { return TALL.includes(f.t.man_made) || f.t.amenity === "place_of_worship" ? 15 : f.t.natural === "peak" ? 0 : f.poly ? 5 : 4; }
 function drawOverlay() {
   const box = $("overlay"); box.innerHTML = "";
   const sh = state.shot;
-  if (!sh || !state.feats || !state.showLabels) return;
-  const cand = state.feats.filter(f => (f.w >= 2 || f.name) && f.d >= 150 && f.d <= SEARCH_M);
+  if (!sh || !state.showLabels) return;
+  const sun = sunPos(sh.t || Date.now(), sh.pos.lat, sh.pos.lon);
+  if (sun.el > -1) {
+    const p = projectDir(sh, sun.az, sun.el);
+    if (p) addLabel(p, "☀ השמש", { sun: true, az: sun.az, el: sun.el }, "sun");
+  }
+  if (!state.feats) return;
+  const cand = state.feats.filter(f => isDistinct(f) && f.d >= 150 && f.d <= SEARCH_M);
   cand.sort((a, b) => b.w - a.w || a.d - b.d);
   const placed = [];
   for (const f of cand) {
@@ -878,18 +960,21 @@ function drawOverlay() {
     const p = projectLL(sh, f.ll, overlayHeight(f));
     if (!p || placed.some(q => Math.abs(q.u - p.u) < sh.w * 0.07 && Math.abs(q.v - p.v) < sh.h * 0.03)) continue;
     placed.push(p);
-    const b = document.createElement("button");
-    b.className = "lm"; b.innerHTML = '<i></i><span></span>';
-    b.querySelector("span").textContent = (f.name || f.type).slice(0, 22);
-    placeAt(b, p.u, p.v);
-    b.style.transform = `scale(${1 / zoom.z})`;
-    b.onclick = ev => {
-      ev.stopPropagation();
-      state.anchorStep = { kind: "label", f };
-      hint(`הקש איפה "${(f.name || f.type).slice(0, 20)}" באמת נמצא בתמונה`);
-    };
-    box.appendChild(b);
+    addLabel(p, `${f.t.amenity === "place_of_worship" ? "🕌 " : TALL.includes(f.t.man_made) ? "🗼 " : f.t.natural === "peak" ? "⛰ " : ""}${f.name || f.type}`, f);
   }
+}
+function addLabel(p, text, f, cls) {
+  const b = document.createElement("button");
+  b.className = "lm" + (cls ? " " + cls : ""); b.innerHTML = '<i></i><span></span>';
+  b.querySelector("span").textContent = text.slice(0, 24);
+  placeAt(b, p.u, p.v);
+  b.style.transform = `scale(${1 / zoom.z})`;
+  b.onclick = ev => {
+    ev.stopPropagation();
+    state.anchorStep = { kind: "label", f };
+    hint(f.sun ? "הקש על מרכז השמש בתמונה" : `הקש איפה "${text.slice(0, 20)}" באמת נמצא בתמונה (הבסיס)`);
+  };
+  $("overlay").appendChild(b);
 }
 
 function runTap(u, v) {
@@ -1105,7 +1190,7 @@ function drawCandPins() {
 }
 
 // ---------- field log: every shot is kept on the phone so it can be sent for analysis ----------
-const APP_VER = "9";
+const APP_VER = "10";
 const LOG_KEY = "pl_log_v1", LOG_MAX = 40;
 state.log = [];
 try { state.log = JSON.parse(localStorage.getItem(LOG_KEY) || "[]"); } catch (e) {}
@@ -1208,7 +1293,7 @@ if (new URLSearchParams(location.search).has("sim")) {
       const c = $("photo"); c.width = img.naturalWidth; c.height = img.naturalHeight; c.getContext("2d").drawImage(img, 0, 0);
       const hdg = +$("simHdg").value, pitch = +$("simPitch").value;
       const R = rotFromEuler((360 - hdg) % 360, 90 + pitch, 0);
-      startResult({ R, pos: { lat: +$("simLat").value, lon: +$("simLon").value, acc: 5 }, w: c.width, h: c.height, sim: true });
+      startResult({ R, Rrel: averagedRotation(state.orientRel), t: window.__simTime || Date.now(), pos: { lat: +$("simLat").value, lon: +$("simLon").value, acc: 5 }, w: c.width, h: c.height, sim: true });
     };
     img.src = URL.createObjectURL(file);
   };
