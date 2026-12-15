@@ -282,6 +282,8 @@ $("startBtn").onclick = async () => {
   try {
     const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: "environment" }, width: { ideal: 1920 }, height: { ideal: 1080 } }, audio: false });
     $("video").srcObject = stream;
+    // what the browser actually gives us (resolution, zoom, stabilisation...) - needed to pin down the field of view
+    try { const tr = stream.getVideoTracks()[0], s = tr.getSettings(); state.camInfo = { label: tr.label, w: s.width, h: s.height, zoom: s.zoom, resizeMode: s.resizeMode, facing: s.facingMode }; } catch (e) {}
   } catch (e) { $("startErr").textContent = "אין גישה למצלמה: " + e.message; return; }
   navigator.geolocation.watchPosition(p => {
     state.pos = { lat: p.coords.latitude, lon: p.coords.longitude, acc: p.coords.accuracy, alt: p.coords.altitude };
@@ -859,12 +861,13 @@ function setAnchorBrg(u, v, trueBrg, d, name, how, ll) {
   state.anchorStep = null;
   const raw = pixelRay(sh, u, v).rawBrg, off = angDiff(trueBrg, raw);
   const fix = angDiff(off, shotOff(sh));
-  sh.anchor = { u, v, lat: ll ? r6(ll[0]) : null, lon: ll ? r6(ll[1]) : null, d: isFinite(d) ? Math.round(d) : null, name, how, off: +off.toFixed(2), fix: +fix.toFixed(1) };
+  sh.anchor = { u, v, offC: r1(Math.atan((u - sh.w / 2) / focalPx(sh)) * R2D), lat: ll ? r6(ll[0]) : null, lon: ll ? r6(ll[1]) : null, d: isFinite(d) ? Math.round(d) : null, name, how, off: +off.toFixed(2), fix: +fix.toFixed(1) };
   const m = $("anchorMark"); placeAt(m, u, v); m.style.display = "block"; m.classList.remove("pending");
   startSession(sh, name, how);
   // also teaches the compass calibration (far anchors only: GPS error)
   if (d >= 250) addCalibSample(off);
-  if (sh.log) { sh.log.anchor = sh.anchor; markDirty(sh.log); saveLog(); }
+  // anchor photos are logged even without a target tap: they are what tells us how good the anchors are
+  ensureLog(sh); sh.log.anchor = sh.anchor; markDirty(sh.log); saveLog();
   drawOverlay();
   if (state.tap) runTap(state.tap.u, state.tap.v);
   hint(state.tap ? "הכיוון ננעל לפי העוגן" : "הכיוון ננעל. עכשיו הקש על המטרה");
@@ -927,6 +930,7 @@ function projectDir(shot, az, el) {
 // Field test (v10, 15:08): the ☀ label had exactly the sun's height but sat ~17° to the side (compass error,
 // direction-dependent: -7° towards NW, +17° towards SW at the same spot -> magnetic interference). The tilt is
 // reliable, so we look for the brightest blob in a band at the sun's predicted height, anywhere across the photo.
+const SUN_CENTER_MAX_DEG = 4;
 function detectSun(shot) {
   const sun = sunPos(shot.t || Date.now(), shot.pos.lat, shot.pos.lon);
   if (sun.el < 1) return null;
@@ -963,6 +967,17 @@ function autoSunAnchor(sh) {
   if (!s) return;
   const fixAbs = angDiff(s.az, pixelRay(sh, s.u, s.v).brg);
   if (Math.abs(fixAbs) > 40) return;   // implausible: probably not the sun
+  // Field test (v11): a sun near the edge of the frame gave a heading 4-6° off - the angle of an off-centre
+  // pixel depends on the camera's field of view, which in the browser (cropped, stabilised video) is not
+  // known exactly. Near the centre that error vanishes, so only lock when the sun is close to the middle.
+  const f = focalPx(sh), offC = Math.atan(Math.abs(s.u - sh.w / 2) / f) * R2D;   // sideways offset is what biases the heading
+  if (offC > SUN_CENTER_MAX_DEG) {
+    placeAt($("anchorMark"), s.u, s.v); $("anchorMark").style.display = "block"; $("anchorMark").classList.add("pending");
+    hint("☀ השמש רחוקה מהמרכז. לנעילה מדויקת צלם שוב עם השמש בצלב");
+    toast("זיהיתי את השמש, אבל היא רחוקה מהמרכז. צלם שוב כשהשמש בצלב שבאמצע המסך.");
+    ensureLog(sh); sh.log.sunSeen = { u: Math.round(s.u), v: Math.round(s.v), az: r1(s.az), el: r1(s.el), offC: r1(offC), rawBrg: r1(pixelRay(sh, s.u, s.v).rawBrg) }; markDirty(sh.log); saveLog();
+    return;
+  }
   sh.anchor = null;
   setAnchorBrg(s.u, s.v, s.az, Infinity, "השמש", "sun-auto");
   toast(`☀ זיהיתי את השמש. המצפן טעה ב-${Math.abs(fixAbs).toFixed(0)}°, תיקנתי. הכיוון נעול גם לצילומים הבאים`);
@@ -1237,7 +1252,7 @@ function drawCandPins() {
 }
 
 // ---------- field log: every shot is kept on the phone so it can be sent for analysis ----------
-const APP_VER = "11";
+const APP_VER = "12";
 const LOG_KEY = "pl_log_v1", LOG_MAX = 40;
 state.log = [];
 try { state.log = JSON.parse(localStorage.getItem(LOG_KEY) || "[]"); } catch (e) {}
@@ -1255,15 +1270,19 @@ function thumbOf(canvas) {
   return t.toDataURL("image/jpeg", 0.6);
 }
 const r6 = x => +(+x).toFixed(6), r1 = x => +(+x).toFixed(1);
+function ensureLog(sh) {
+  if (sh.log) return sh.log;
+  const c = pixelRay(sh, sh.w / 2, sh.h / 2), raw = bearingOf(mul(sh.R, [0, 0, -1]));
+  sh.log = { id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6), t: new Date().toISOString(), ver: APP_VER, sim: !!sh.sim, pos: { lat: r6(sh.pos.lat), lon: r6(sh.pos.lon), acc: Math.round(sh.pos.acc || 0) },
+    img: { w: sh.w, h: sh.h }, centerBrg: r1(c.brg), centerRaw: r1(raw), centerElev: r1(c.elev), calib: r1(calibOffset()), oriSamples: sh.oriSamples || null,
+    relBrg: sh.Rrel ? r1(bearingOf(mul(sh.Rrel, HV))) : null, absBrgHV: r1(bearingOf(mul(sh.R, HV))), cam: state.camInfo || null, thumb: thumbOf($("photo")) };
+  state.log.push(sh.log);
+  if (state.log.length > LOG_MAX) state.log.shift();
+  return sh.log;
+}
 function logTap(u, v, ray) {
   const sh = state.shot;
-  if (!sh.log) {
-    const c = pixelRay(sh, sh.w / 2, sh.h / 2);
-    sh.log = { id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6), t: new Date().toISOString(), ver: APP_VER, sim: !!sh.sim, pos: { lat: r6(sh.pos.lat), lon: r6(sh.pos.lon), acc: Math.round(sh.pos.acc || 0) },
-      img: { w: sh.w, h: sh.h }, centerBrg: r1(c.brg), centerElev: r1(c.elev), calib: r1(calibOffset()), oriSamples: sh.oriSamples || null, thumb: thumbOf($("photo")) };
-    state.log.push(sh.log);
-    if (state.log.length > LOG_MAX) state.log.shift();
-  }
+  ensureLog(sh);
   sh.log.tap = { u: Math.round(u), v: Math.round(v), brg: r1(ray.brg), rawBrg: r1(ray.rawBrg), elev: r1(ray.elev) };
   sh.log.dem = !!state.dem;
   sh.log.anchor = sh.anchor || null;
