@@ -76,6 +76,11 @@
   <button class="primary" id="startBtn">התחל</button>
   <p style="font-size:13px">האפליקציה תבקש גישה למצלמה ולמיקום. המיקום נשלח ל-OpenStreetMap כדי למשוך את המקומות מסביבך.</p>
   <p id="startErr" style="color:var(--warn)"></p>
+  <div style="border-top:1px solid var(--line);padding-top:14px;display:flex;flex-direction:column;gap:8px;align-items:center">
+    <span id="logCount" style="color:var(--muted)"></span>
+    <div style="display:flex;gap:8px"><button id="logShare">שלח יומן</button><button id="logClear">נקה יומן</button></div>
+    <span id="ver" style="color:var(--muted);font-size:12px"></span>
+  </div>
 </section>
 
 <section id="cam" class="screen">
@@ -104,6 +109,7 @@
       <div id="status">טוען את המקומות מסביב…</div>
       <div id="cands"></div>
       <div id="detail"></div>
+      <div style="text-align:center;margin-top:14px"><button id="logShare2" class="linkish">שלח יומן</button></div>
     </div>
   </div>
 </section>
@@ -246,7 +252,8 @@ $("shoot").onclick = () => {
   const c = $("photo");
   c.width = v.videoWidth; c.height = v.videoHeight;
   c.getContext("2d").drawImage(v, 0, 0);
-  startResult({ R, pos: { ...state.pos }, w: c.width, h: c.height });
+  const oriSamples = state.orient.filter(o => performance.now() - o.t < 800).length;
+  startResult({ R, pos: { ...state.pos }, w: c.width, h: c.height, oriSamples });
 };
 $("back").onclick = () => { state.shot = null; show(new URLSearchParams(location.search).has("sim") ? "sim" : "cam"); };
 
@@ -270,9 +277,10 @@ function startResult(shot) {
   $("status").textContent = "טוען את המקומות מסביב…";
   fetchFeatures(shot.pos).then(all => {
     if (state.shot !== shot) return;
-    const feats = all.filter(f => Math.abs(angDiff(f.b, center.brg)) <= halfFov + MAX_DEV_DEG + 5);
+    const feats = all.filter(f => f.d < 200 || Math.abs(angDiff(f.b, center.brg)) <= halfFov + MAX_DEV_DEG + 5);
     state.feats = feats;
-    $("status").textContent = feats.length ? `יש ${feats.length} מקומות במפה בכיוון הצילום. הקש על התמונה.` : "לא נמצאו מקומות במפה בכיוון הזה.";
+    const nb = feats.filter(f => f.poly).length;
+    $("status").textContent = feats.length ? `יש במפה ${nb} מבנים ו-${feats.length - nb} מקומות נוספים בכיוון הצילום. הקש על התמונה.` : "לא נמצאו מקומות במפה בכיוון הזה.";
     if (state.tap) runTap(state.tap.u, state.tap.v);
   }).catch(err => { if (state.shot === shot) $("status").textContent = "לא הצלחתי לטעון את המפה: " + err.message; });
 }
@@ -280,7 +288,8 @@ function startResult(shot) {
 // ---------- map data (OpenStreetMap via Overpass) ----------
 // The whole area around the user is loaded once, as soon as there is a location fix, and cached on the phone.
 // Public Overpass servers can take a minute to answer, so this must happen before the user shoots, not after.
-const AREA_R = SEARCH_M + 500, AREA_REUSE_M = 800, AREA_KEY = "pl_area_v1";
+const AREA_R = SEARCH_M + 500, AREA_REUSE_M = 800, AREA_KEY = "pl_area_v2";
+try { localStorage.removeItem("pl_area_v1"); } catch (e) {}
 state.area = null; state.areaLoading = null;
 try { const a = JSON.parse(localStorage.getItem(AREA_KEY) || "null"); if (a && Date.now() - a.t < 7 * 864e5) state.area = a; } catch (e) {}
 
@@ -291,7 +300,8 @@ function ensureArea(pos, onStatus) {
   if (state.areaLoading && dist([state.areaLoading.lat, state.areaLoading.lon], [pos.lat, pos.lon]) < AREA_REUSE_M) return state.areaLoading.p;
   const lat = +pos.lat.toFixed(5), lon = +pos.lon.toFixed(5);
   const ar = `(around:${AREA_R},${lat},${lon})`;
-  const q = `[out:json][timeout:120];(nwr["name"]${ar};nwr["amenity"]${ar};nwr["historic"]${ar};nwr["tourism"]${ar};nwr["man_made"]${ar};node["natural"="peak"]${ar};way["building"]${ar};);out center tags;`;
+  // points of interest as centers; buildings with their full outline (needed to know what the ray hits first)
+  const q = `[out:json][timeout:120];(nwr["name"]${ar};nwr["amenity"]${ar};nwr["historic"]${ar};nwr["tourism"]${ar};nwr["man_made"]${ar};node["natural"="peak"]${ar};);out center tags;way["building"]${ar};out tags geom;`;
   const p = (async () => {
     let lastErr, tries = 0;
     const t0 = Date.now();
@@ -306,11 +316,25 @@ function ensureArea(pos, onStatus) {
           const txt = await r.text();
           if (!r.ok || txt[0] !== "{") throw new Error(r.ok ? "השרת עמוס" : "HTTP " + r.status);
           const els = JSON.parse(txt).elements || [];
-          const compact = [];
+          const byId = new Map();
           for (const e of els) {
-            const ll = e.lat != null ? [e.lat, e.lon] : e.center ? [e.center.lat, e.center.lon] : null;
-            if (ll && weightOf(e.tags || {})) compact.push([e.type[0] + e.id, +ll[0].toFixed(6), +ll[1].toFixed(6), e.tags]);
+            const t = e.tags || {}, w = weightOf(t);
+            if (!w) continue;
+            const key = e.type[0] + e.id;
+            let ll = null, g = null;
+            if (e.geometry && e.geometry.length >= 3) {
+              g = []; let sa = 0, so = 0;
+              for (const p of e.geometry) { g.push(+p.lat.toFixed(6), +p.lon.toFixed(6)); sa += p.lat; so += p.lon; }
+              ll = [sa / e.geometry.length, so / e.geometry.length];
+            } else if (e.lat != null) ll = [e.lat, e.lon];
+            else if (e.center) ll = [e.center.lat, e.center.lon];
+            if (!ll) continue;
+            const prev = byId.get(key);
+            if (prev && prev[4] && !g) continue;
+            const tags = w > 0.4 ? t : { building: t.building, "building:levels": t["building:levels"], height: t.height };
+            byId.set(key, [key, +ll[0].toFixed(6), +ll[1].toFixed(6), tags, g]);
           }
+          const compact = [...byId.values()];
           const area = { lat, lon, t: Date.now(), items: compact };
           state.area = area;
           try { localStorage.setItem(AREA_KEY, JSON.stringify(area)); } catch (e) {}
@@ -335,7 +359,115 @@ function areaStatusChip() {
 
 async function fetchFeatures(pos) {
   const area = await ensureArea(pos, n => { $("status").textContent = n > 2 ? `שרת המפות איטי כרגע, מנסה שוב (${n})…` : "טוען את המקומות מסביב (פעם ראשונה באזור עלולה לקחת עד דקה)…"; });
-  return toFeatures(area.items.map(([id, la, lo, tags]) => ({ id, lat: la, lon: lo, tags })), pos);
+  return buildTargets(area.items, pos);
+}
+
+// ---------- geometry in a local metric frame centred on the camera (x = east, y = north, metres) ----------
+function makeProj(lat0, lon0) {
+  const ky = 110574, kx = 111320 * Math.cos(lat0 * D2R);
+  return { fwd: (la, lo) => [(lo - lon0) * kx, (la - lat0) * ky], inv: (x, y) => [lat0 + y / ky, lon0 + x / kx] };
+}
+function pointInPoly(p, poly) {
+  let inside = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const [xi, yi] = poly[i], [xj, yj] = poly[j];
+    if ((yi > p[1]) !== (yj > p[1]) && p[0] < (xj - xi) * (p[1] - yi) / (yj - yi) + xi) inside = !inside;
+  }
+  return inside;
+}
+function polyArea(poly) { let a = 0; for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) a += poly[j][0] * poly[i][1] - poly[i][0] * poly[j][1]; return Math.abs(a / 2); }
+// distance along the ray (origin = camera, direction dx,dy) to the first edge of the polygon, or null
+function rayPoly(dx, dy, poly) {
+  let best = null;
+  for (let i = 0; i < poly.length; i++) {
+    const [ax, ay] = poly[i], [bx, by] = poly[(i + 1) % poly.length];
+    const ex = bx - ax, ey = by - ay, den = dx * ey - dy * ex;
+    if (Math.abs(den) < 1e-12) continue;
+    const t = (ax * ey - ay * ex) / den, s = (ax * dy - ay * dx) / den;
+    if (t > 0 && s >= 0 && s <= 1 && (best === null || t < best)) best = t;
+  }
+  return best;
+}
+
+const POI_RADIUS_M = 12;
+function buildTargets(items, pos) {
+  const P = makeProj(pos.lat, pos.lon), me = [pos.lat, pos.lon];
+  const blds = [], pts = [];
+  for (const [id, la, lo, t, g] of items) {
+    const w = weightOf(t);
+    if (!w) continue;
+    const ll = [la, lo], d = dist(me, ll);
+    if (d > SEARCH_M + 200) continue;
+    const f = { id, ll, t, w, d, b: brg(me, ll), name: nameOf(t), type: typeLabel(t), c: P.fwd(la, lo) };
+    if (g) {
+      f.poly = []; f.gll = [];
+      for (let i = 0; i < g.length; i += 2) { f.poly.push(P.fwd(g[i], g[i + 1])); f.gll.push([g[i], g[i + 1]]); }
+      if (pointInPoly([0, 0], f.poly)) continue;                 // the building you are standing in / next to
+      f.rad = Math.max(...f.poly.map(p => Math.hypot(p[0] - f.c[0], p[1] - f.c[1])));
+      f.area = polyArea(f.poly);
+      blds.push(f);
+    } else {
+      if (d < 15) continue;
+      f.rad = POI_RADIUS_M;
+      pts.push(f);
+    }
+  }
+  // a named point inside (or right next to) a building describes that building
+  const free = [];
+  for (const p of pts) {
+    let host = null;
+    for (const b of blds) {
+      if (Math.abs(b.c[0] - p.c[0]) > b.rad + 40 || Math.abs(b.c[1] - p.c[1]) > b.rad + 40) continue;
+      if (pointInPoly(p.c, b.poly)) { host = b; break; }
+      if (!host && p.t.amenity && b.t.amenity === p.t.amenity && !b.name && Math.hypot(b.c[0] - p.c[0], b.c[1] - p.c[1]) < 40) host = b;
+    }
+    if (host) {
+      if (p.name && !host.name) host.name = p.name;
+      if (p.w > host.w) { host.w = p.w; host.type = p.type; }
+      host.t = { ...p.t, ...host.t, name: host.t.name || p.t.name };
+    } else free.push(p);
+  }
+  const kept = [];
+  free.sort((a, b) => b.w - a.w || (b.name ? 1 : 0) - (a.name ? 1 : 0));
+  for (const f of free) {
+    if (kept.some(k => dist(k.ll, f.ll) < 30 && (!f.name || k.name === f.name))) continue;
+    kept.push(f);
+  }
+  return blds.concat(kept);
+}
+
+// everything the ray at bearing b passes through, nearest first: [[distance, target], ...]
+function rayHits(targets, b) {
+  const dx = Math.sin(b * D2R), dy = Math.cos(b * D2R), hits = [];
+  for (const f of targets) {
+    const along = f.c[0] * dx + f.c[1] * dy;
+    if (along < -f.rad) continue;
+    const lat = Math.abs(f.c[0] * dy - f.c[1] * dx);
+    if (lat > f.rad) continue;
+    const t = f.poly ? rayPoly(dx, dy, f.poly) : along - Math.sqrt(f.rad * f.rad - lat * lat);
+    if (t != null && t > 0 && t < SEARCH_M) hits.push([t, f]);
+  }
+  hits.sort((a, b) => a[0] - b[0]);
+  return hits;
+}
+
+// What you point at is normally the FIRST thing the line of sight hits. Things behind it are possible
+// (you can see over low roofs, especially from high ground) but each one in front lowers the odds.
+const BEHIND_FACTOR = 0.6, SCAN_DEG = 11, SCAN_STEP = 0.5;
+function bonusOf(f) { return f.w >= 3 ? 1.0 : f.w >= 2 ? 0.6 : f.w >= 1 ? 0.3 : 0; }
+function rankAlongRay(targets, rayBrg) {
+  const best = new Map();
+  for (let o = -SCAN_DEG; o <= SCAN_DEG + 1e-9; o += SCAN_STEP) {
+    const g = Math.exp(-0.5 * (o / SIGMA_DEG) ** 2);
+    const hits = rayHits(targets, rayBrg + o);
+    for (let k = 0; k < Math.min(hits.length, 10); k++) {
+      const [t, f] = hits[k];
+      const s = g * Math.pow(BEHIND_FACTOR, k) * (1 + bonusOf(f));
+      const cur = best.get(f);
+      if (!cur || s > cur.score) best.set(f, { score: s, k, hitDist: t, off: o });
+    }
+  }
+  return [...best.entries()].map(([f, r]) => ({ ...f, ...r, dev: Math.abs(r.off) })).sort((a, b) => b.score - a.score);
 }
 
 const TYPE_HE = {
@@ -366,28 +498,6 @@ function weightOf(t) {
   if (t.building) return 0.4;
   return 0;
 }
-function toFeatures(els, pos) {
-  const me = [pos.lat, pos.lon];
-  let out = [];
-  for (const e of els) {
-    const ll = e.lat != null ? [e.lat, e.lon] : e.center ? [e.center.lat, e.center.lon] : null;
-    const t = e.tags || {};
-    const w = weightOf(t);
-    if (!ll || !w) continue;
-    const d = dist(me, ll);
-    if (d < 30 || d > SEARCH_M + 200) continue;
-    out.push({ id: e.id, ll, t, w, d, b: brg(me, ll), name: nameOf(t), type: typeLabel(t) });
-  }
-  // a named point and the building it sits in are the same place: keep the more informative one
-  out.sort((a, b) => b.w - a.w || (b.name ? 1 : 0) - (a.name ? 1 : 0));
-  const kept = [];
-  for (const f of out) {
-    if (kept.some(k => dist(k.ll, f.ll) < 30 && (!f.name || k.name === f.name || k.t.amenity === f.t.amenity))) continue;
-    kept.push(f);
-  }
-  return kept;
-}
-
 // ---------- tap -> candidates ----------
 $("photo").addEventListener("click", ev => {
   if (!state.shot) return;
@@ -407,18 +517,13 @@ function runTap(u, v) {
   state.ray = ray;
   drawRay(ray.brg);
   if (!state.feats) { $("status").textContent = "עוד רגע, טוען את המקומות מסביב…"; return; }
-  const scored = [];
-  for (const f of state.feats) {
-    const dev = Math.abs(angDiff(f.b, ray.brg));
-    if (dev > MAX_DEV_DEG) continue;
-    scored.push({ ...f, dev, score: f.w * Math.exp(-0.5 * (dev / SIGMA_DEG) ** 2) });
-  }
-  scored.sort((a, b) => b.score - a.score);
-  state.cands = scored.slice(0, 5);
+  state.cands = rankAlongRay(state.feats, ray.brg).slice(0, 5);
+  state.sel = null;
   $("detail").style.display = "none";
   $("status").textContent = state.cands.length ? "מה זה כנראה:" : "לא מצאתי מקום במפה בכיוון הזה. אפשר להקיש על המפה.";
   renderCands();
   drawCandPins();
+  logTap(u, v, ray);
 }
 
 function renderCands() {
@@ -428,7 +533,7 @@ function renderCands() {
     b.className = "cand" + (state.sel === c ? " sel" : "");
     b.innerHTML = `<span class="num">${i + 1}</span><span class="main"><div class="name"></div><div class="sub"></div></span><span class="dist">${fmtDist(c.d)}</span>`;
     b.querySelector(".name").textContent = c.name ? `${c.type} · ${c.name}` : c.type;
-    b.querySelector(".sub").textContent = `${dirName(c.b)} · ${Math.round(c.b)}°`;
+    b.querySelector(".sub").textContent = `${dirName(c.b)} · ${Math.round(c.b)}°` + (c.k === 0 ? " · ראשון בקו הראייה" : c.k > 0 ? ` · ${c.k} מבנים לפניו` : "");
     b.onclick = () => selectCand(c);
     box.appendChild(b);
   });
@@ -452,6 +557,7 @@ function selectCand(c) {
       <div>כיוון</div><div>${dirName(brg(me, c.ll))} (${Math.round(brg(me, c.ll))}°)</div>
       <div>נ"צ</div><div dir="ltr" style="text-align:right">${lat}, ${lon}</div>
       ${c.t && (c.t["addr:street"] || c.t["addr:city"]) ? `<div>כתובת</div><div class="addr"></div>` : ""}
+      ${c.area ? `<div>גודל</div><div>שטח ${Math.round(c.area)} מ"ר · אורך ${Math.round(2 * c.rad)} מ'${c.t["building:levels"] ? ` · ${c.t["building:levels"]} קומות` : ""}</div>` : ""}
     </div>
     <div class="row">
       <button class="primary" id="okBtn">זה נכון</button>
@@ -465,11 +571,17 @@ function selectCand(c) {
   d.querySelector(".sub").textContent = c.name ? c.type : "ללא שם במפה";
   const addr = d.querySelector(".addr");
   if (addr) addr.textContent = [c.t["addr:street"], c.t["addr:housenumber"], c.t["addr:city"]].filter(Boolean).join(" ");
+  logChoice(c, false);
   $("okBtn").onclick = () => {
+    logChoice(c, true);
     if (state.ray) {
-      const delta = angDiff(brg(me, c.ll), state.ray.brg);
+      // aim at the part of the target nearest the tapped line, not its centre (matters for big, close buildings)
+      let tb = brg(me, c.ll);
+      if (c.poly) { const offs = c.poly.map(p => angDiff((Math.atan2(p[0], p[1]) * R2D + 360) % 360, state.ray.brg)); const lo = Math.min(...offs), hi = Math.max(...offs); tb = (lo <= 0 && hi >= 0) ? state.ray.brg : state.ray.brg + (Math.abs(lo) < Math.abs(hi) ? lo : hi); }
+      const delta = angDiff(tb, state.ray.brg);
+      if (Math.abs(delta) > 30) { toast("הסטייה גדולה מדי (מעל 30°), לא כיילתי. נסה לכייל את המצפן בתנועת שמונה."); return; }
       saveCalib({ offset: calibOffset() + delta, t: Date.now() });
-      toast(`תודה. הכיוון כויל (${delta > 0 ? "+" : ""}${delta.toFixed(0)}°) לצילומים הבאים`);
+      toast(Math.abs(delta) < 0.5 ? "תודה. הכיוון כבר מדויק" : `תודה. הכיוון כויל (${delta > 0 ? "+" : ""}${delta.toFixed(0)}°) לצילומים הבאים`);
     }
   };
   $("copyBtn").onclick = () => navigator.clipboard.writeText(`${lat}, ${lon}`).then(() => toast("הועתק"), () => toast(`${lat}, ${lon}`));
@@ -487,9 +599,14 @@ function initMap() {
     L.control.layers({ "לוויין": sat, "מפה": osm }, null, { position: "topleft" }).addTo(state.map);
     state.map.on("click", e => {
       if (!state.shot) return;
-      const ll = [e.latlng.lat, e.latlng.lng];
-      const near = (state.feats || []).filter(f => dist(f.ll, ll) < 40).sort((a, b) => dist(a.ll, ll) - dist(b.ll, ll))[0];
-      selectCand(near || { ll, t: {}, name: "", type: "נקודה שבחרת במפה", d: dist([state.shot.pos.lat, state.shot.pos.lon], ll), b: brg([state.shot.pos.lat, state.shot.pos.lon], ll) });
+      const ll = [e.latlng.lat, e.latlng.lng], me = [state.shot.pos.lat, state.shot.pos.lon];
+      const xy = makeProj(me[0], me[1]).fwd(ll[0], ll[1]);
+      const feats = state.feats || [];
+      const inside = feats.find(f => f.poly && pointInPoly(xy, f.poly));
+      const near = inside || feats.filter(f => !f.poly && dist(f.ll, ll) < 30).sort((a, b) => dist(a.ll, ll) - dist(b.ll, ll))[0];
+      const pick = near ? { ...near, viaMap: true } : { ll, t: {}, name: "", type: "נקודה שבחרת במפה", d: dist(me, ll), b: brg(me, ll), viaMap: true };
+      pick.tapLL = ll;
+      selectCand(pick);
     });
   }
   Object.values(state.layers).forEach(l => l && state.map.removeLayer(l));
@@ -515,14 +632,86 @@ function drawRay(b) {
 }
 function drawCandPins() {
   if (state.layers.pins) state.map.removeLayer(state.layers.pins);
-  state.layers.pins = L.layerGroup(state.cands.map((c, i) => L.marker(c.ll, {
+  const layers = [];
+  const selIsExtra = state.sel && !state.cands.includes(state.sel);
+  for (const c of selIsExtra ? [...state.cands, state.sel] : state.cands) {
+    if (!c.gll) continue;
+    const on = state.sel === c;
+    layers.push(L.polygon(c.gll, { color: on ? "#2fbf71" : "#4f8cff", weight: on ? 3 : 2, fillOpacity: on ? .35 : .15 }).on("click", () => selectCand(c)));
+  }
+  state.cands.forEach((c, i) => layers.push(L.marker(c.ll, {
     icon: L.divIcon({ className: "", html: `<div class="pin${state.sel === c ? " sel" : ""}">${i + 1}</div>`, iconSize: [24, 24], iconAnchor: [12, 12] })
-  }).on("click", () => selectCand(c)))).addTo(state.map);
+  }).on("click", () => selectCand(c))));
+  if (selIsExtra) layers.push(L.marker(state.sel.ll, { icon: L.divIcon({ className: "", html: `<div class="pin sel">✓</div>`, iconSize: [24, 24], iconAnchor: [12, 12] }) }));
+  state.layers.pins = L.layerGroup(layers).addTo(state.map);
   if (state.cands.length && !state.sel) {
     const b = L.latLngBounds([[state.shot.pos.lat, state.shot.pos.lon], ...state.cands.map(c => c.ll)]);
     state.map.fitBounds(b, { padding: [24, 24], maxZoom: 17 });
   }
 }
+
+// ---------- field log: every shot is kept on the phone so it can be sent for analysis ----------
+const APP_VER = "2";
+const LOG_KEY = "pl_log_v1", LOG_MAX = 40;
+state.log = [];
+try { state.log = JSON.parse(localStorage.getItem(LOG_KEY) || "[]"); } catch (e) {}
+function saveLog() {
+  while (true) {
+    try { localStorage.setItem(LOG_KEY, JSON.stringify(state.log)); break; }
+    catch (e) { if (state.log.length <= 1) break; state.log.shift(); }   // out of space: drop the oldest
+  }
+  updateLogUi();
+}
+function thumbOf(canvas) {
+  const s = 420 / Math.max(canvas.width, canvas.height), t = document.createElement("canvas");
+  t.width = Math.round(canvas.width * s); t.height = Math.round(canvas.height * s);
+  t.getContext("2d").drawImage(canvas, 0, 0, t.width, t.height);
+  return t.toDataURL("image/jpeg", 0.6);
+}
+const r6 = x => +(+x).toFixed(6), r1 = x => +(+x).toFixed(1);
+function logTap(u, v, ray) {
+  const sh = state.shot;
+  if (!sh.log) {
+    const c = pixelRay(sh, sh.w / 2, sh.h / 2);
+    sh.log = { t: new Date().toISOString(), ver: APP_VER, sim: !!sh.sim, pos: { lat: r6(sh.pos.lat), lon: r6(sh.pos.lon), acc: Math.round(sh.pos.acc || 0) },
+      img: { w: sh.w, h: sh.h }, centerBrg: r1(c.brg), centerElev: r1(c.elev), calib: r1(calibOffset()), oriSamples: sh.oriSamples || null, thumb: thumbOf($("photo")) };
+    state.log.push(sh.log);
+    if (state.log.length > LOG_MAX) state.log.shift();
+  }
+  sh.log.tap = { u: Math.round(u), v: Math.round(v), brg: r1(ray.brg), elev: r1(ray.elev) };
+  sh.log.cands = state.cands.map(c => ({ name: c.name, type: c.type, lat: r6(c.ll[0]), lon: r6(c.ll[1]), d: Math.round(c.d), b: r1(c.b), k: c.k, off: c.off, score: +c.score.toFixed(3) }));
+  sh.log.chosen = null; sh.log.confirmed = false;
+  saveLog();
+}
+function logChoice(c, confirmed) {
+  const L_ = state.shot && state.shot.log;
+  if (!L_) return;
+  L_.chosen = { name: c.name, type: c.type, lat: r6(c.ll[0]), lon: r6(c.ll[1]), d: Math.round(c.d), b: r1(c.b), rank: state.cands.indexOf(c) + 1 || null, viaMap: !!c.viaMap,
+    tapLat: c.tapLL ? r6(c.tapLL[0]) : undefined, tapLon: c.tapLL ? r6(c.tapLL[1]) : undefined };
+  if (confirmed) L_.confirmed = true;
+  saveLog();
+}
+async function shareLog() {
+  if (!state.log.length) return toast("היומן ריק");
+  const data = JSON.stringify({ app: "point-locate", ver: APP_VER, exported: new Date().toISOString(), ua: navigator.userAgent, fovLongDeg: FOV_LONG_DEG, entries: state.log });
+  const name = `point-locate-log-${new Date().toISOString().slice(0, 16).replace(/[:T]/g, "-")}.txt`;
+  const file = new File([data], name, { type: "text/plain" });
+  if (navigator.canShare && navigator.canShare({ files: [file] })) {
+    try { await navigator.share({ files: [file], title: "יומן Point Locate" }); return; } catch (e) { if (e.name === "AbortError") return; }
+  }
+  const a = document.createElement("a"); a.href = URL.createObjectURL(file); a.download = name; document.body.appendChild(a); a.click(); a.remove();
+  toast("היומן נשמר בהורדות");
+}
+function clearLog() { if (confirm("למחוק את כל היומן מהטלפון?")) { state.log = []; saveLog(); } }
+function updateLogUi() {
+  const n = state.log.length;
+  $("logCount").textContent = n ? `ביומן: ${n} צילומים` : "היומן ריק";
+  $("logShare").disabled = !n; $("logClear").style.display = n ? "" : "none";
+  $("logShare2").textContent = `שלח יומן (${n})`;
+}
+$("logShare").onclick = shareLog; $("logShare2").onclick = shareLog; $("logClear").onclick = clearLog;
+$("ver").textContent = "גרסה " + APP_VER;
+updateLogUi();
 
 function toast(msg) { const t = $("toast"); t.textContent = msg; t.style.display = "block"; clearTimeout(toast.h); toast.h = setTimeout(() => t.style.display = "none", 2600); }
 
@@ -537,7 +726,7 @@ if (new URLSearchParams(location.search).has("sim")) {
       const c = $("photo"); c.width = img.naturalWidth; c.height = img.naturalHeight; c.getContext("2d").drawImage(img, 0, 0);
       const hdg = +$("simHdg").value, pitch = +$("simPitch").value;
       const R = rotFromEuler((360 - hdg) % 360, 90 + pitch, 0);
-      startResult({ R, pos: { lat: +$("simLat").value, lon: +$("simLon").value, acc: 5 }, w: c.width, h: c.height });
+      startResult({ R, pos: { lat: +$("simLat").value, lon: +$("simLon").value, acc: 5 }, w: c.width, h: c.height, sim: true });
     };
     img.src = URL.createObjectURL(file);
   };
