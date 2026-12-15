@@ -1,0 +1,547 @@
+<!doctype html>
+<html lang="he" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
+<title>מה זה שם?</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<style>
+  :root{--bg:#0f1115;--panel:#181b22;--line:#2a2f3a;--text:#eef0f4;--muted:#9aa3b2;--accent:#4f8cff;--ok:#2fbf71;--warn:#e0a526}
+  *{box-sizing:border-box}
+  html,body{margin:0;height:100%;background:var(--bg);color:var(--text);font:15px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif;overflow:hidden}
+  button{font:inherit;color:inherit;border:0;border-radius:12px;padding:12px 16px;background:var(--panel);cursor:pointer}
+  button.primary{background:var(--accent);color:#fff;font-weight:600}
+  .screen{position:fixed;inset:0;display:none}
+  .screen.on{display:block}
+
+  /* start */
+  #start{display:none;padding:32px 24px;text-align:center}
+  #start.on{display:flex;flex-direction:column;justify-content:center;gap:18px}
+  #start h1{margin:0;font-size:28px}
+  #start p{margin:0;color:var(--muted)}
+
+  /* camera */
+  #video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;background:#000}
+  #hud{position:absolute;top:0;left:0;right:0;padding:calc(env(safe-area-inset-top) + 10px) 14px 10px;display:flex;gap:8px;flex-wrap:wrap;background:linear-gradient(#000a,#0000)}
+  .chip{background:#000a;border:1px solid #fff2;border-radius:999px;padding:4px 10px;font-size:13px;white-space:nowrap}
+  .chip.bad{border-color:var(--warn);color:var(--warn)}
+  .chip.ok{border-color:var(--ok);color:var(--ok)}
+  #crosshair{position:absolute;left:50%;top:50%;width:28px;height:28px;margin:-14px 0 0 -14px;border:2px solid #fffc;border-radius:50%;pointer-events:none}
+  #shoot{position:absolute;bottom:calc(env(safe-area-inset-bottom) + 26px);left:50%;transform:translateX(-50%);width:76px;height:76px;border-radius:50%;background:#fff;border:6px solid #fff6;padding:0}
+  #rotateWarn{position:absolute;inset:0;display:none;align-items:center;justify-content:center;background:#000d;font-size:18px;text-align:center;padding:24px}
+
+  /* result */
+  #photoWrap{position:absolute;top:0;left:0;right:0;height:46%;background:#000}
+  #photo{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;touch-action:none}
+  #photoHint{position:absolute;bottom:8px;left:0;right:0;text-align:center;pointer-events:none}
+  #photoHint span{background:#000b;padding:6px 12px;border-radius:999px;font-size:14px}
+  #tapMark{position:absolute;width:22px;height:22px;margin:-11px 0 0 -11px;border:3px solid var(--accent);border-radius:50%;box-shadow:0 0 0 2px #000a;display:none;pointer-events:none}
+  #back{position:absolute;top:calc(env(safe-area-inset-top) + 8px);right:8px;background:#000a;padding:8px 12px;font-size:14px}
+  #sheet{position:absolute;top:46%;left:0;right:0;bottom:0;display:flex;flex-direction:column;background:var(--bg)}
+  #map{height:38%;min-height:150px;border-bottom:1px solid var(--line)}
+  #list{flex:1;overflow:auto;padding:8px 10px calc(env(safe-area-inset-bottom) + 10px)}
+  #status{color:var(--muted);padding:10px 6px;text-align:center}
+  .cand{display:flex;align-items:center;gap:10px;width:100%;text-align:right;margin:6px 0;padding:10px 12px;background:var(--panel);border:1px solid var(--line)}
+  .cand.sel{border-color:var(--accent)}
+  .num{flex:none;width:26px;height:26px;border-radius:50%;background:var(--accent);color:#fff;display:flex;align-items:center;justify-content:center;font-weight:700;font-size:14px}
+  .cand .main{flex:1;min-width:0}
+  .cand .name{font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .cand .sub{color:var(--muted);font-size:13px}
+  .cand .dist{flex:none;font-weight:600}
+  #detail{display:none;padding:4px 2px}
+  #detail h2{margin:4px 0 2px;font-size:20px}
+  #detail .sub{color:var(--muted)}
+  .kv{display:grid;grid-template-columns:auto 1fr;gap:4px 12px;margin:12px 0}
+  .kv div:nth-child(odd){color:var(--muted)}
+  .row{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0}
+  .row button,.row a{flex:1 1 40%;text-align:center}
+  a.btn{display:block;text-decoration:none;color:inherit;background:var(--panel);border-radius:12px;padding:12px 16px}
+  .linkish{background:none;color:var(--accent);padding:8px 4px}
+  .pin{background:var(--accent);color:#fff;border-radius:50%;width:24px;height:24px;display:flex;align-items:center;justify-content:center;font-weight:700;font-size:13px;border:2px solid #fff}
+  .pin.sel{background:var(--ok)}
+  .me{width:14px;height:14px;border-radius:50%;background:#fff;border:3px solid var(--accent)}
+  #toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);background:#000d;padding:8px 14px;border-radius:999px;display:none;z-index:9999}
+
+  /* sim (desktop testing only) */
+  #sim{padding:18px;overflow:auto}
+  #sim label{display:block;margin:8px 0 2px;color:var(--muted)}
+  #sim input{width:100%;padding:8px;border-radius:8px;border:1px solid var(--line);background:var(--panel);color:var(--text)}
+</style>
+</head>
+<body>
+
+<section id="start" class="screen on">
+  <h1>מה זה שם?</h1>
+  <p>מצלמים, מקישים על מה שמעניין אותך, ומקבלים מה זה, איפה זה ובאיזה מרחק.</p>
+  <button class="primary" id="startBtn">התחל</button>
+  <p style="font-size:13px">האפליקציה תבקש גישה למצלמה ולמיקום. המיקום נשלח ל-OpenStreetMap כדי למשוך את המקומות מסביבך.</p>
+  <p id="startErr" style="color:var(--warn)"></p>
+</section>
+
+<section id="cam" class="screen">
+  <video id="video" playsinline autoplay muted></video>
+  <div id="hud">
+    <span class="chip" id="chipGps">מיקום: ממתין</span>
+    <span class="chip" id="chipHdg">כיוון: ממתין</span>
+    <span class="chip" id="chipMap">מפה: ממתין</span>
+    <span class="chip" id="chipCal" style="display:none"></span>
+  </div>
+  <div id="crosshair"></div>
+  <button id="shoot" aria-label="צלם"></button>
+  <div id="rotateWarn">החזק את הטלפון לאורך</div>
+</section>
+
+<section id="result" class="screen">
+  <div id="photoWrap">
+    <canvas id="photo"></canvas>
+    <div id="tapMark"></div>
+    <div id="photoHint"><span id="photoHintText">הקש על מה שמעניין אותך</span></div>
+    <button id="back">צילום חדש</button>
+  </div>
+  <div id="sheet">
+    <div id="map"></div>
+    <div id="list">
+      <div id="status">טוען את המקומות מסביב…</div>
+      <div id="cands"></div>
+      <div id="detail"></div>
+    </div>
+  </div>
+</section>
+
+<section id="sim" class="screen">
+  <h2>מצב בדיקה (מחשב)</h2>
+  <label>תמונה</label><input type="file" id="simFile" accept="image/*">
+  <label>קו רוחב</label><input id="simLat" value="">
+  <label>קו אורך</label><input id="simLon" value="">
+  <label>כיוון מרכז התמונה (מעלות)</label><input id="simHdg" value="0">
+  <label>הטיה מעלה/מטה (מעלות)</label><input id="simPitch" value="0">
+  <p><button class="primary" id="simGo">המשך</button></p>
+</section>
+
+<div id="toast"></div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const D2R = Math.PI / 180, R2D = 180 / Math.PI, R_E = 6371000;
+const OVERPASS = ["https://overpass-api.de/api/interpreter", "https://overpass.private.coffee/api/interpreter"];
+const FOV_LONG_DEG = 76;      // camera field of view across the long side of the frame (assumed, ~24mm-equivalent lens)
+const SEARCH_M = 3000;        // how far to look for candidates
+const SIGMA_DEG = 5;          // expected compass error, used for ranking
+const MAX_DEV_DEG = 15;
+
+const state = { pos: null, orient: [], calib: loadCalib(), shot: null, feats: null, cands: [], sel: null, map: null, layers: {} };
+
+// ---------- orientation math (W3C deviceorientation: Rz(alpha)·Rx(beta)·Ry(gamma), earth frame x=E y=N z=up) ----------
+function rotFromEuler(a, b, g) {
+  a *= D2R; b *= D2R; g *= D2R;
+  const ca = Math.cos(a), sa = Math.sin(a), cb = Math.cos(b), sb = Math.sin(b), cg = Math.cos(g), sg = Math.sin(g);
+  return [
+    [ca * cg - sa * sb * sg, -sa * cb, ca * sg + sa * sb * cg],
+    [sa * cg + ca * sb * sg,  ca * cb, sa * sg - ca * sb * cg],
+    [-cb * sg,                sb,      cb * cg]];
+}
+const mul = (R, v) => [0, 1, 2].map(i => R[i][0] * v[0] + R[i][1] * v[1] + R[i][2] * v[2]);
+const norm = v => { const n = Math.hypot(...v); return v.map(x => x / n); };
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const bearingOf = v => (Math.atan2(v[0], v[1]) * R2D + 360) % 360;
+const elevOf = v => Math.asin(Math.max(-1, Math.min(1, norm(v)[2]))) * R2D;
+
+// average the last ~0.8 s of orientation into one rotation (smooths compass jitter)
+function averagedRotation() {
+  const now = performance.now();
+  const recent = state.orient.filter(o => now - o.t < 800);
+  const use = recent.length ? recent : state.orient.slice(-1);
+  if (!use.length) return null;
+  let f = [0, 0, 0], u = [0, 0, 0];
+  for (const o of use) {
+    const fo = mul(o.R, [0, 0, -1]), uo = mul(o.R, [0, 1, 0]);
+    f = f.map((x, i) => x + fo[i]); u = u.map((x, i) => x + uo[i]);
+  }
+  const z = norm(f.map(x => -x)), x = norm(cross(norm(u), z)), y = cross(z, x);
+  return [[x[0], y[0], z[0]], [x[1], y[1], z[1]], [x[2], y[2], z[2]]];
+}
+
+// ---------- geo helpers ----------
+function dest(lat, lon, brg, d) {
+  return [lat + (d * Math.cos(brg * D2R) / R_E) * R2D, lon + (d * Math.sin(brg * D2R) / (R_E * Math.cos(lat * D2R))) * R2D];
+}
+function dist(a, b) {
+  const p1 = a[0] * D2R, p2 = b[0] * D2R, dl = (b[1] - a[1]) * D2R;
+  const h = Math.sin((p2 - p1) / 2) ** 2 + Math.cos(p1) * Math.cos(p2) * Math.sin(dl / 2) ** 2;
+  return 2 * R_E * Math.asin(Math.sqrt(h));
+}
+function brg(a, b) {
+  const p1 = a[0] * D2R, p2 = b[0] * D2R, dl = (b[1] - a[1]) * D2R;
+  return (Math.atan2(Math.sin(dl) * Math.cos(p2), Math.cos(p1) * Math.sin(p2) - Math.sin(p1) * Math.cos(p2) * Math.cos(dl)) * R2D + 360) % 360;
+}
+const angDiff = (a, b) => ((a - b + 540) % 360) - 180;
+const fmtDist = m => m < 1000 ? `${Math.round(m / 10) * 10} מ'` : `${(m / 1000).toFixed(m < 10000 ? 2 : 1)} ק"מ`;
+const DIRS = ["צפון", "צפון-מזרח", "מזרח", "דרום-מזרח", "דרום", "דרום-מערב", "מערב", "צפון-מערב"];
+const dirName = b => DIRS[Math.round(b / 45) % 8];
+
+// ---------- compass calibration (constant bias learned from one confirmed answer) ----------
+function loadCalib() {
+  try { const c = JSON.parse(localStorage.getItem("pl_calib") || "null"); if (c && Date.now() - c.t < 30 * 60 * 1000) return c; } catch (e) {}
+  return null;
+}
+function saveCalib(c) { state.calib = c; try { c ? localStorage.setItem("pl_calib", JSON.stringify(c)) : localStorage.removeItem("pl_calib"); } catch (e) {} updateCalibChip(); }
+function calibOffset() { return state.calib ? state.calib.offset : 0; }
+function updateCalibChip() {
+  const ch = $("chipCal");
+  if (state.calib) { ch.style.display = ""; ch.className = "chip ok"; ch.textContent = `מכויל (${state.calib.offset > 0 ? "+" : ""}${state.calib.offset.toFixed(0)}°)`; }
+  else ch.style.display = "none";
+}
+
+// ---------- start: camera, GPS, compass ----------
+$("startBtn").onclick = async () => {
+  $("startErr").textContent = "";
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: "environment" }, width: { ideal: 1920 }, height: { ideal: 1080 } }, audio: false });
+    $("video").srcObject = stream;
+  } catch (e) { $("startErr").textContent = "אין גישה למצלמה: " + e.message; return; }
+  navigator.geolocation.watchPosition(p => {
+    state.pos = { lat: p.coords.latitude, lon: p.coords.longitude, acc: p.coords.accuracy, alt: p.coords.altitude };
+    const ch = $("chipGps"); ch.textContent = `מיקום ±${Math.round(p.coords.accuracy)} מ'`; ch.className = "chip" + (p.coords.accuracy > 25 ? " bad" : "");
+    if (p.coords.accuracy < 100 && !areaCovers(state.pos) && !state.areaLoading) {
+      ensureArea(state.pos).then(areaStatusChip, () => { $("chipMap").textContent = "מפה: שגיאה, ינסה שוב"; $("chipMap").className = "chip bad"; });
+    }
+    areaStatusChip();
+  }, e => { $("chipGps").textContent = "אין מיקום"; $("chipGps").className = "chip bad"; }, { enableHighAccuracy: true, maximumAge: 0 });
+  const onOri = e => {
+    if (e.alpha == null) return;
+    const R = rotFromEuler(e.alpha, e.beta, e.gamma);
+    state.orient.push({ t: performance.now(), R });
+    if (state.orient.length > 120) state.orient.shift();
+    const f = mul(R, [0, 0, -1]);
+    $("chipHdg").textContent = `כיוון ${Math.round((bearingOf(f) + calibOffset() + 360) % 360)}° ${dirName((bearingOf(f) + calibOffset() + 360) % 360)}`;
+    $("chipHdg").className = "chip";
+  };
+  if ("ondeviceorientationabsolute" in window) window.addEventListener("deviceorientationabsolute", onOri);
+  else window.addEventListener("deviceorientation", e => { if (e.absolute) onOri(e); });
+  setTimeout(() => { if (!state.orient.length) { $("chipHdg").textContent = "אין מצפן"; $("chipHdg").className = "chip bad"; } }, 2500);
+  updateCalibChip();
+  show("cam");
+};
+
+function checkPortrait() {
+  const land = (screen.orientation && Math.abs(screen.orientation.angle) === 90) || window.innerWidth > window.innerHeight;
+  $("rotateWarn").style.display = land && $("cam").classList.contains("on") ? "flex" : "none";
+}
+window.addEventListener("resize", checkPortrait);
+
+function show(id) {
+  document.querySelectorAll(".screen").forEach(s => s.classList.toggle("on", s.id === id));
+  checkPortrait();
+}
+
+// ---------- capture ----------
+$("shoot").onclick = () => {
+  const v = $("video");
+  if (!v.videoWidth) return toast("המצלמה עוד לא מוכנה");
+  if (!state.pos) return toast("עדיין אין מיקום, חכה כמה שניות");
+  const R = averagedRotation();
+  if (!R) return toast("אין נתוני מצפן במכשיר הזה");
+  const c = $("photo");
+  c.width = v.videoWidth; c.height = v.videoHeight;
+  c.getContext("2d").drawImage(v, 0, 0);
+  startResult({ R, pos: { ...state.pos }, w: c.width, h: c.height });
+};
+$("back").onclick = () => { state.shot = null; show(new URLSearchParams(location.search).has("sim") ? "sim" : "cam"); };
+
+// direction of a pixel in the captured frame (portrait), in earth coordinates
+function pixelRay(shot, u, v) {
+  const f = (Math.max(shot.w, shot.h) / 2) / Math.tan(FOV_LONG_DEG / 2 * D2R);
+  const dev = [(u - shot.w / 2) / f, (shot.h / 2 - v) / f, -1];
+  const e = mul(shot.R, dev);
+  return { brg: (bearingOf(e) + calibOffset() + 360) % 360, elev: elevOf(e) };
+}
+
+function startResult(shot) {
+  state.shot = shot; state.feats = null; state.cands = []; state.sel = null; state.tap = null;
+  $("tapMark").style.display = "none"; $("cands").innerHTML = ""; $("detail").style.display = "none";
+  $("photoHintText").textContent = "הקש על מה שמעניין אותך";
+  show("result");
+  initMap();
+  const center = pixelRay(shot, shot.w / 2, shot.h / 2);
+  const halfFov = Math.atan((Math.min(shot.w, shot.h) / 2) / ((Math.max(shot.w, shot.h) / 2) / Math.tan(FOV_LONG_DEG / 2 * D2R))) * R2D;
+  drawSector(center.brg, halfFov);
+  $("status").textContent = "טוען את המקומות מסביב…";
+  fetchFeatures(shot.pos).then(all => {
+    if (state.shot !== shot) return;
+    const feats = all.filter(f => Math.abs(angDiff(f.b, center.brg)) <= halfFov + MAX_DEV_DEG + 5);
+    state.feats = feats;
+    $("status").textContent = feats.length ? `יש ${feats.length} מקומות במפה בכיוון הצילום. הקש על התמונה.` : "לא נמצאו מקומות במפה בכיוון הזה.";
+    if (state.tap) runTap(state.tap.u, state.tap.v);
+  }).catch(err => { if (state.shot === shot) $("status").textContent = "לא הצלחתי לטעון את המפה: " + err.message; });
+}
+
+// ---------- map data (OpenStreetMap via Overpass) ----------
+// The whole area around the user is loaded once, as soon as there is a location fix, and cached on the phone.
+// Public Overpass servers can take a minute to answer, so this must happen before the user shoots, not after.
+const AREA_R = SEARCH_M + 500, AREA_REUSE_M = 800, AREA_KEY = "pl_area_v1";
+state.area = null; state.areaLoading = null;
+try { const a = JSON.parse(localStorage.getItem(AREA_KEY) || "null"); if (a && Date.now() - a.t < 7 * 864e5) state.area = a; } catch (e) {}
+
+function areaCovers(pos) { return state.area && dist([state.area.lat, state.area.lon], [pos.lat, pos.lon]) < AREA_REUSE_M; }
+
+function ensureArea(pos, onStatus) {
+  if (areaCovers(pos)) return Promise.resolve(state.area);
+  if (state.areaLoading && dist([state.areaLoading.lat, state.areaLoading.lon], [pos.lat, pos.lon]) < AREA_REUSE_M) return state.areaLoading.p;
+  const lat = +pos.lat.toFixed(5), lon = +pos.lon.toFixed(5);
+  const ar = `(around:${AREA_R},${lat},${lon})`;
+  const q = `[out:json][timeout:120];(nwr["name"]${ar};nwr["amenity"]${ar};nwr["historic"]${ar};nwr["tourism"]${ar};nwr["man_made"]${ar};node["natural"="peak"]${ar};way["building"]${ar};);out center tags;`;
+  const p = (async () => {
+    let lastErr, tries = 0;
+    const t0 = Date.now();
+    while (Date.now() - t0 < 4 * 60000) {
+      for (const url of OVERPASS) {
+        tries++;
+        onStatus && onStatus(tries);
+        try {
+          const ctl = new AbortController(); const to = setTimeout(() => ctl.abort(), 130000);
+          const r = await fetch(url, { method: "POST", body: "data=" + encodeURIComponent(q), headers: { "Content-Type": "application/x-www-form-urlencoded" }, signal: ctl.signal });
+          clearTimeout(to);
+          const txt = await r.text();
+          if (!r.ok || txt[0] !== "{") throw new Error(r.ok ? "השרת עמוס" : "HTTP " + r.status);
+          const els = JSON.parse(txt).elements || [];
+          const compact = [];
+          for (const e of els) {
+            const ll = e.lat != null ? [e.lat, e.lon] : e.center ? [e.center.lat, e.center.lon] : null;
+            if (ll && weightOf(e.tags || {})) compact.push([e.type[0] + e.id, +ll[0].toFixed(6), +ll[1].toFixed(6), e.tags]);
+          }
+          const area = { lat, lon, t: Date.now(), items: compact };
+          state.area = area;
+          try { localStorage.setItem(AREA_KEY, JSON.stringify(area)); } catch (e) {}
+          return area;
+        } catch (e) { lastErr = e; await new Promise(r => setTimeout(r, 2000)); }
+      }
+    }
+    throw lastErr || new Error("שגיאה");
+  })();
+  state.areaLoading = { lat, lon, p };
+  p.finally(() => { if (state.areaLoading && state.areaLoading.p === p) state.areaLoading = null; });
+  return p;
+}
+
+function areaStatusChip() {
+  const ch = $("chipMap");
+  if (!ch) return;
+  if (state.pos && areaCovers(state.pos)) { ch.textContent = `מפה: ${state.area.items.length} מקומות`; ch.className = "chip ok"; }
+  else if (state.areaLoading) { ch.textContent = "מפה: טוען…"; ch.className = "chip"; }
+  else { ch.textContent = "מפה: ממתין"; ch.className = "chip"; }
+}
+
+async function fetchFeatures(pos) {
+  const area = await ensureArea(pos, n => { $("status").textContent = n > 2 ? `שרת המפות איטי כרגע, מנסה שוב (${n})…` : "טוען את המקומות מסביב (פעם ראשונה באזור עלולה לקחת עד דקה)…"; });
+  return toFeatures(area.items.map(([id, la, lo, tags]) => ({ id, lat: la, lon: lo, tags })), pos);
+}
+
+const TYPE_HE = {
+  place_of_worship: "מקום תפילה", school: "בית ספר", kindergarten: "גן ילדים", townhall: "מועצה / עירייה", hospital: "בית חולים",
+  clinic: "מרפאה", pharmacy: "בית מרקחת", police: "משטרה", fire_station: "כיבוי אש", fuel: "תחנת דלק", university: "אוניברסיטה",
+  college: "מכללה", community_centre: "מתנ\"ס", library: "ספרייה", post_office: "דואר", bank: "בנק", restaurant: "מסעדה", cafe: "בית קפה",
+  marketplace: "שוק", parking: "חניה", sports_centre: "מרכז ספורט", water_tower: "מגדל מים", tower: "מגדל", mast: "אנטנה",
+  peak: "פסגה", monument: "אנדרטה", ruins: "חורבה", archaeological_site: "אתר ארכיאולוגי", viewpoint: "תצפית", hotel: "מלון", attraction: "אטרקציה"
+};
+const RELIGION_HE = { muslim: "מסגד", jewish: "בית כנסת", christian: "כנסייה", druze: "בית תפילה דרוזי" };
+function typeLabel(t) {
+  if (t.amenity === "place_of_worship") return RELIGION_HE[t.religion] || TYPE_HE.place_of_worship;
+  for (const k of ["amenity", "man_made", "historic", "tourism", "natural", "shop", "leisure", "office"]) if (t[k] && TYPE_HE[t[k]]) return TYPE_HE[t[k]];
+  if (t.building && t.building !== "yes") return "מבנה (" + t.building + ")";
+  if (t.building) return "מבנה";
+  if (t.place) return "יישוב / שכונה";
+  if (t.shop) return "חנות";
+  return "מקום";
+}
+const nameOf = t => t["name:he"] || t.name || t["name:en"] || t["name:ar"] || "";
+const LANDMARK = new Set(["place_of_worship", "school", "townhall", "hospital", "university", "college", "police", "fire_station", "fuel", "community_centre"]);
+function weightOf(t) {
+  // roads, land-use areas, boundaries, power lines etc. are not "a thing you point at"
+  if (t.place || t.highway || t.landuse || t.boundary || t.power || t.waterway || t.route || t.railway || t.barrier || t.natural === "wood" || t.natural === "scrub") return 0;
+  if (LANDMARK.has(t.amenity) || t.historic || t.tourism || t.natural === "peak" || ["tower", "water_tower", "mast"].includes(t.man_made)) return 3;
+  if (nameOf(t)) return 2;
+  if (t.amenity || t.shop) return 1;
+  if (t.building) return 0.4;
+  return 0;
+}
+function toFeatures(els, pos) {
+  const me = [pos.lat, pos.lon];
+  let out = [];
+  for (const e of els) {
+    const ll = e.lat != null ? [e.lat, e.lon] : e.center ? [e.center.lat, e.center.lon] : null;
+    const t = e.tags || {};
+    const w = weightOf(t);
+    if (!ll || !w) continue;
+    const d = dist(me, ll);
+    if (d < 30 || d > SEARCH_M + 200) continue;
+    out.push({ id: e.id, ll, t, w, d, b: brg(me, ll), name: nameOf(t), type: typeLabel(t) });
+  }
+  // a named point and the building it sits in are the same place: keep the more informative one
+  out.sort((a, b) => b.w - a.w || (b.name ? 1 : 0) - (a.name ? 1 : 0));
+  const kept = [];
+  for (const f of out) {
+    if (kept.some(k => dist(k.ll, f.ll) < 30 && (!f.name || k.name === f.name || k.t.amenity === f.t.amenity))) continue;
+    kept.push(f);
+  }
+  return kept;
+}
+
+// ---------- tap -> candidates ----------
+$("photo").addEventListener("click", ev => {
+  if (!state.shot) return;
+  const c = $("photo"), r = c.getBoundingClientRect();
+  const scale = Math.min(r.width / c.width, r.height / c.height);
+  const ox = (r.width - c.width * scale) / 2, oy = (r.height - c.height * scale) / 2;
+  const u = (ev.clientX - r.left - ox) / scale, v = (ev.clientY - r.top - oy) / scale;
+  if (u < 0 || v < 0 || u > c.width || v > c.height) return;
+  const m = $("tapMark"); m.style.left = (ev.clientX - r.left) + "px"; m.style.top = (ev.clientY - r.top) + "px"; m.style.display = "block";
+  state.tap = { u, v };
+  $("photoHintText").textContent = "אפשר להקיש שוב כדי לבחור נקודה אחרת";
+  runTap(u, v);
+});
+
+function runTap(u, v) {
+  const ray = pixelRay(state.shot, u, v);
+  state.ray = ray;
+  drawRay(ray.brg);
+  if (!state.feats) { $("status").textContent = "עוד רגע, טוען את המקומות מסביב…"; return; }
+  const scored = [];
+  for (const f of state.feats) {
+    const dev = Math.abs(angDiff(f.b, ray.brg));
+    if (dev > MAX_DEV_DEG) continue;
+    scored.push({ ...f, dev, score: f.w * Math.exp(-0.5 * (dev / SIGMA_DEG) ** 2) });
+  }
+  scored.sort((a, b) => b.score - a.score);
+  state.cands = scored.slice(0, 5);
+  $("detail").style.display = "none";
+  $("status").textContent = state.cands.length ? "מה זה כנראה:" : "לא מצאתי מקום במפה בכיוון הזה. אפשר להקיש על המפה.";
+  renderCands();
+  drawCandPins();
+}
+
+function renderCands() {
+  const box = $("cands"); box.innerHTML = "";
+  state.cands.forEach((c, i) => {
+    const b = document.createElement("button");
+    b.className = "cand" + (state.sel === c ? " sel" : "");
+    b.innerHTML = `<span class="num">${i + 1}</span><span class="main"><div class="name"></div><div class="sub"></div></span><span class="dist">${fmtDist(c.d)}</span>`;
+    b.querySelector(".name").textContent = c.name ? `${c.type} · ${c.name}` : c.type;
+    b.querySelector(".sub").textContent = `${dirName(c.b)} · ${Math.round(c.b)}°`;
+    b.onclick = () => selectCand(c);
+    box.appendChild(b);
+  });
+  const other = document.createElement("button");
+  other.className = "linkish"; other.textContent = "זה לא ברשימה? הקש על המקום במפה";
+  other.onclick = () => toast("הקש על המקום במפה");
+  box.appendChild(other);
+}
+
+function selectCand(c) {
+  state.sel = c;
+  renderCands(); drawCandPins();
+  if (c.ll) state.map.setView(c.ll, Math.max(state.map.getZoom(), 16));
+  const me = [state.shot.pos.lat, state.shot.pos.lon];
+  const lat = c.ll[0].toFixed(6), lon = c.ll[1].toFixed(6);
+  const d = $("detail"); d.style.display = "block";
+  d.innerHTML = `
+    <h2></h2><div class="sub"></div>
+    <div class="kv">
+      <div>מרחק</div><div>${fmtDist(dist(me, c.ll))}</div>
+      <div>כיוון</div><div>${dirName(brg(me, c.ll))} (${Math.round(brg(me, c.ll))}°)</div>
+      <div>נ"צ</div><div dir="ltr" style="text-align:right">${lat}, ${lon}</div>
+      ${c.t && (c.t["addr:street"] || c.t["addr:city"]) ? `<div>כתובת</div><div class="addr"></div>` : ""}
+    </div>
+    <div class="row">
+      <button class="primary" id="okBtn">זה נכון</button>
+      <button id="copyBtn">העתק נ"צ</button>
+    </div>
+    <div class="row">
+      <a class="btn" target="_blank" rel="noopener" href="https://www.google.com/maps/search/?api=1&query=${lat},${lon}">פתח בגוגל מפות</a>
+      <a class="btn" target="_blank" rel="noopener" href="https://www.google.com/maps/dir/?api=1&destination=${lat},${lon}">ניווט</a>
+    </div>`;
+  d.querySelector("h2").textContent = c.name || c.type;
+  d.querySelector(".sub").textContent = c.name ? c.type : "ללא שם במפה";
+  const addr = d.querySelector(".addr");
+  if (addr) addr.textContent = [c.t["addr:street"], c.t["addr:housenumber"], c.t["addr:city"]].filter(Boolean).join(" ");
+  $("okBtn").onclick = () => {
+    if (state.ray) {
+      const delta = angDiff(brg(me, c.ll), state.ray.brg);
+      saveCalib({ offset: calibOffset() + delta, t: Date.now() });
+      toast(`תודה. הכיוון כויל (${delta > 0 ? "+" : ""}${delta.toFixed(0)}°) לצילומים הבאים`);
+    }
+  };
+  $("copyBtn").onclick = () => navigator.clipboard.writeText(`${lat}, ${lon}`).then(() => toast("הועתק"), () => toast(`${lat}, ${lon}`));
+  d.scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+// ---------- map ----------
+function initMap() {
+  const me = [state.shot.pos.lat, state.shot.pos.lon];
+  if (!state.map) {
+    state.map = L.map("map", { zoomControl: false, attributionControl: true });
+    const osm = L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 19, attribution: "© OpenStreetMap" });
+    const sat = L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}", { maxZoom: 19, attribution: "Imagery © Esri" });
+    sat.addTo(state.map);
+    L.control.layers({ "לוויין": sat, "מפה": osm }, null, { position: "topleft" }).addTo(state.map);
+    state.map.on("click", e => {
+      if (!state.shot) return;
+      const ll = [e.latlng.lat, e.latlng.lng];
+      const near = (state.feats || []).filter(f => dist(f.ll, ll) < 40).sort((a, b) => dist(a.ll, ll) - dist(b.ll, ll))[0];
+      selectCand(near || { ll, t: {}, name: "", type: "נקודה שבחרת במפה", d: dist([state.shot.pos.lat, state.shot.pos.lon], ll), b: brg([state.shot.pos.lat, state.shot.pos.lon], ll) });
+    });
+  }
+  Object.values(state.layers).forEach(l => l && state.map.removeLayer(l));
+  state.layers = {};
+  state.layers.me = L.marker(me, { icon: L.divIcon({ className: "", html: '<div class="me"></div>', iconSize: [14, 14] }) }).addTo(state.map);
+  state.map.setView(me, 15);
+  setTimeout(() => state.map.invalidateSize(), 50);
+}
+function drawSector(center, half) {
+  const p = state.shot.pos, pts = [[p.lat, p.lon]];
+  for (let a = -half; a <= half + 0.01; a += half / 8) pts.push(dest(p.lat, p.lon, center + a, SEARCH_M));
+  if (state.layers.sector) state.map.removeLayer(state.layers.sector);
+  state.layers.sector = L.polygon(pts, { color: "#fff", weight: 1, opacity: .5, fillOpacity: .06 }).addTo(state.map);
+  state.map.fitBounds(state.layers.sector.getBounds(), { padding: [10, 10] });
+}
+function drawRay(b) {
+  const p = state.shot.pos;
+  if (state.layers.ray) state.map.removeLayer(state.layers.ray);
+  const wedge = [[p.lat, p.lon], dest(p.lat, p.lon, b - SIGMA_DEG, SEARCH_M), dest(p.lat, p.lon, b + SIGMA_DEG, SEARCH_M)];
+  state.layers.ray = L.layerGroup([
+    L.polygon(wedge, { stroke: false, fillColor: "#4f8cff", fillOpacity: .18 }),
+    L.polyline([[p.lat, p.lon], dest(p.lat, p.lon, b, SEARCH_M)], { color: "#4f8cff", weight: 3 })]).addTo(state.map);
+}
+function drawCandPins() {
+  if (state.layers.pins) state.map.removeLayer(state.layers.pins);
+  state.layers.pins = L.layerGroup(state.cands.map((c, i) => L.marker(c.ll, {
+    icon: L.divIcon({ className: "", html: `<div class="pin${state.sel === c ? " sel" : ""}">${i + 1}</div>`, iconSize: [24, 24], iconAnchor: [12, 12] })
+  }).on("click", () => selectCand(c)))).addTo(state.map);
+  if (state.cands.length && !state.sel) {
+    const b = L.latLngBounds([[state.shot.pos.lat, state.shot.pos.lon], ...state.cands.map(c => c.ll)]);
+    state.map.fitBounds(b, { padding: [24, 24], maxZoom: 17 });
+  }
+}
+
+function toast(msg) { const t = $("toast"); t.textContent = msg; t.style.display = "block"; clearTimeout(toast.h); toast.h = setTimeout(() => t.style.display = "none", 2600); }
+
+// ---------- desktop test mode: ?sim ----------
+if (new URLSearchParams(location.search).has("sim")) {
+  show("sim");
+  $("simGo").onclick = () => {
+    const file = $("simFile").files[0];
+    if (!file) return toast("בחר תמונה");
+    const img = new Image();
+    img.onload = () => {
+      const c = $("photo"); c.width = img.naturalWidth; c.height = img.naturalHeight; c.getContext("2d").drawImage(img, 0, 0);
+      const hdg = +$("simHdg").value, pitch = +$("simPitch").value;
+      const R = rotFromEuler((360 - hdg) % 360, 90 + pitch, 0);
+      startResult({ R, pos: { lat: +$("simLat").value, lon: +$("simLon").value, acc: 5 }, w: c.width, h: c.height });
+    };
+    img.src = URL.createObjectURL(file);
+  };
+}
+</script>
+</body>
+</html>
