@@ -330,6 +330,7 @@ function startResult(shot) {
   $("tapMark").style.display = "none"; $("cands").innerHTML = ""; $("detail").style.display = "none";
   $("photoHintText").textContent = "הגדל באצבעות, ואז הקש על המטרה";
   resetZoom();
+  $("result").classList.remove("big-map", "big-photo"); $("mapBig").textContent = "⤢ מפה";   // new photo: photo first
   show("result");
   initMap();
   const center = pixelRay(shot, shot.w / 2, shot.h / 2);
@@ -756,6 +757,9 @@ function tapPhoto(clientX, clientY) {
   const u = (clientX - r.left - ox) / scale, v = (clientY - r.top - oy) / scale;
   if (u < 0 || v < 0 || u > c.width || v > c.height) return;
   placeTapMark(u, v);
+  // first tap on this photo: open the map large (field test 3: the small map was hard to work with).
+  // Later taps keep whatever layout the user chose.
+  if (!state.tap && !$("result").classList.contains("big-map")) $("mapBig").click();
   state.tap = { u, v };
   $("photoHintText").textContent = "אפשר להקיש שוב כדי לתקן";
   runTap(u, v);
@@ -807,7 +811,7 @@ function renderCands() {
 function selectCand(c) {
   state.sel = c;
   renderCands(); drawCandPins();
-  if (c.ll) state.map.setView(c.ll, Math.max(state.map.getZoom(), 16));
+  if (c.ll && !c.viaMap) state.map.setView(c.ll, Math.max(state.map.getZoom(), 17));
   const me = [state.shot.pos.lat, state.shot.pos.lon];
   const lat = c.ll[0].toFixed(6), lon = c.ll[1].toFixed(6);
   const d = $("detail"); d.style.display = "block";
@@ -950,7 +954,7 @@ function drawRay(b) {
   if (state.layers.ray) state.map.removeLayer(state.layers.ray);
   const wedge = [[p.lat, p.lon], dest(p.lat, p.lon, b - SIGMA_DEG, SEARCH_M), dest(p.lat, p.lon, b + SIGMA_DEG, SEARCH_M)];
   state.layers.ray = L.layerGroup([
-    L.polygon(wedge, { stroke: false, fillColor: "#4f8cff", fillOpacity: .18 }),
+    L.polygon(wedge, { stroke: false, fillColor: "#4f8cff", fillOpacity: .07, interactive: false }),
     L.polyline([[p.lat, p.lon], dest(p.lat, p.lon, b, SEARCH_M)], { color: "#4f8cff", weight: 3 })]).addTo(state.map);
 }
 function drawCandPins() {
@@ -966,15 +970,20 @@ function drawCandPins() {
     icon: L.divIcon({ className: "", html: `<div class="pin${state.sel === c ? " sel" : ""}">${i + 1}</div>`, iconSize: [24, 24], iconAnchor: [12, 12] })
   }).on("click", () => selectCand(c))));
   if (selIsExtra) layers.push(L.marker(state.sel.ll, { icon: L.divIcon({ className: "", html: `<div class="pin sel">✓</div>`, iconSize: [24, 24], iconAnchor: [12, 12] }) }));
-  state.layers.pins = L.layerGroup(layers).addTo(state.map);
-  if (state.cands.length && !state.sel) {
-    const b = L.latLngBounds([[state.shot.pos.lat, state.shot.pos.lon], ...state.cands.map(c => c.ll)]);
-    state.map.fitBounds(b, { padding: [24, 24], maxZoom: 17 });
+  // the likely stretch of the tapped line (terrain point ± 1° of tilt) as a thick yellow band
+  const g = state.cands.find(c => c.ground && c.band && c.band[0]);
+  if (g) {
+    const p = state.shot.pos, far = g.band[1] || g.d * 1.3;
+    layers.unshift(L.polyline([dest(p.lat, p.lon, g.b, g.band[0]), dest(p.lat, p.lon, g.b, far)], { color: "#ffd23f", weight: 14, opacity: .35, interactive: false }));
   }
+  state.layers.pins = L.layerGroup(layers).addTo(state.map);
+  // Field test 3: fitting all candidates (some 2-3 km away) left the target area tiny and hard to find.
+  // Zoom straight to the first suggestion, close enough to tell houses apart.
+  if (state.cands.length && !state.sel) state.map.setView(state.cands[0].ll, state.cands[0].d < 150 ? 18 : 17);
 }
 
 // ---------- field log: every shot is kept on the phone so it can be sent for analysis ----------
-const APP_VER = "7";
+const APP_VER = "8";
 const LOG_KEY = "pl_log_v1", LOG_MAX = 40;
 state.log = [];
 try { state.log = JSON.parse(localStorage.getItem(LOG_KEY) || "[]"); } catch (e) {}
