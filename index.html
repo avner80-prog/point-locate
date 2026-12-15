@@ -125,7 +125,9 @@
   </div>
   <div id="sheet">
     <div id="mapBox"><div id="map"></div><button id="mapBig" class="mapbtn" aria-label="מפה גדולה">⤢ מפה</button>
-      <button id="mapNorth" class="mapbtn" style="top:44px">צפון ↑</button>
+      <button id="mapNorth" class="mapbtn" style="top:44px">🧭 מסתובבת איתך</button>
+      <button id="rotL" class="mapbtn" style="top:80px;right:52px;width:38px" aria-label="סובב שמאלה">⟲</button>
+      <button id="rotR" class="mapbtn" style="top:80px;width:38px" aria-label="סובב ימינה">⟳</button>
       <div id="northArrow" title="צפון">N<br>▲</div></div>
     <div id="list">
       <div id="status">טוען את המקומות מסביב…</div>
@@ -149,7 +151,9 @@
 <div id="toast"></div>
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/leaflet-rotate@0.6.2/dist/leaflet-rotate.js"></script>
+<!-- map rotation; second source if the first is blocked or fails on the phone's network -->
+<script src="https://cdn.jsdelivr.net/npm/leaflet-rotate@0.6.2/dist/leaflet-rotate.js"
+  onerror="document.write('<script src=&quot;https://unpkg.com/leaflet-rotate@0.6.2/dist/leaflet-rotate.js&quot;><\/script>')"></script>
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
@@ -684,9 +688,16 @@ function resetZoom() { zoom.z = 1; zoom.tx = 0; zoom.ty = 0; applyZoom(); }
 $("zIn").onclick = () => { const w = $("photoWrap"); zoomAt(zoom.z * 2, w.clientWidth / 2, w.clientHeight / 2); };
 $("zOut").onclick = () => { const w = $("photoWrap"); zoomAt(zoom.z / 2, w.clientWidth / 2, w.clientHeight / 2); };
 $("photoBig").onclick = () => { $("result").classList.remove("big-map"); $("result").classList.toggle("big-photo"); setTimeout(() => { applyZoom(); state.map && state.map.invalidateSize(); }, 220); };
-$("mapBig").onclick = () => { $("result").classList.remove("big-photo"); $("result").classList.toggle("big-map"); $("mapBig").textContent = $("result").classList.contains("big-map") ? "⤡ מפה" : "⤢ מפה"; for (const t of [220, 450]) setTimeout(() => state.map && state.map.invalidateSize(), t); };
+$("mapBig").onclick = () => { $("result").classList.remove("big-photo"); $("result").classList.toggle("big-map"); $("mapBig").textContent = $("result").classList.contains("big-map") ? "⤡ מפה" : "⤢ מפה"; for (const t of [220, 450]) setTimeout(() => { if (state.map) { state.map.invalidateSize(); refreshTiles(); } }, t); };
 
-$("mapNorth").onclick = () => { state.headingUp = !state.headingUp; applyMapBearing(); };
+$("mapNorth").onclick = () => {
+  state.mapMode = MODE_NEXT[state.mapMode] || "live";
+  if (state.mapMode === "live" && !state.orient.length) state.mapMode = "shot";   // no compass (desktop test)
+  applyMapBearing();
+};
+for (const [id, d] of [["rotL", -10], ["rotR", 10]]) $(id).onclick = () => {
+  state.mapMode = "manual"; mapModeUi(); setMapHeading(mapHeading() + d);
+};
 
 const ptrs = new Map();
 let gest = null, lastTap = null;
@@ -844,7 +855,13 @@ function initMap() {
   if (!state.map) {
     // rotatable map (leaflet-rotate): by default the shooting direction points UP, so left/right on the map
     // match left/right in the photo. Rotation by fingers is off so it cannot get turned by accident.
-    state.map = L.map("map", { zoomControl: true, attributionControl: true, rotate: true, bearing: 0, touchRotate: false, shiftKeyRotate: false, rotateControl: false });
+    state.map = L.map("map", { zoomControl: true, attributionControl: true, rotate: true, bearing: 0, touchRotate: true, shiftKeyRotate: true, rotateControl: false });
+    // a rotation the app did not make itself = the user turned the map by hand: stop turning it for them
+    state.map.on("rotate", () => { if (!state.progRot && state.mapMode !== "manual") { state.mapMode = "manual"; mapModeUi(); } updateNorthArrow(); });
+    // don't turn the map under the user's fingers while they tap or drag it
+    const mc = state.map.getContainer();
+    mc.addEventListener("pointerdown", () => { state.mapTouchT = Infinity; }, true);
+    for (const ev of ["pointerup", "pointercancel"]) mc.addEventListener(ev, () => { state.mapTouchT = performance.now(); }, true);
     const osm = L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 19, attribution: "© OpenStreetMap" });
     const sat = L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}", { maxZoom: 19, attribution: "Imagery © Esri" });
     sat.addTo(state.map);
@@ -865,18 +882,62 @@ function initMap() {
   state.layers = {};
   state.layers.me = L.marker(me, { icon: L.divIcon({ className: "", html: '<div class="me"></div>', iconSize: [14, 14] }) }).addTo(state.map);
   state.map.setView(me, 15);
+  if (state.mapMode === "manual" || !state.mapMode) state.mapMode = state.orient.length ? "live" : "shot";
   applyMapBearing();
   setTimeout(() => state.map.invalidateSize(), 50);
 }
-state.headingUp = true;
+
+// ---------- map orientation ----------
+// Field test 3 (v6): the map stayed north-up on the user's phone, and they want it to turn WITH them so they can
+// line it up with what they see. Modes: live (follows the phone's compass), shot (photo direction up),
+// north (north up), manual (turned by the user with two fingers or the ⟲ ⟳ buttons).
+const MAP_BEARING_SIGN = -1;   // verified in the browser: with this sign the given direction is at the top of the map
+const MODE_LABEL = { live: "🧭 מסתובבת איתך", shot: "📷 כיוון הצילום למעלה", north: "צפון למעלה", manual: "✋ סובבת ידנית" };
+const MODE_NEXT = { live: "shot", shot: "north", north: "live", manual: "live" };
 function shotHeading() { return state.shot ? pixelRay(state.shot, state.shot.w / 2, state.shot.h / 2).brg : 0; }
-function applyMapBearing() {
+function setMapHeading(h) {   // h = compass direction to put at the top of the map
   if (!state.map || !state.map.setBearing) return;
-  state.map.setBearing(state.headingUp ? MAP_BEARING_SIGN * shotHeading() : 0);
-  $("mapNorth").textContent = state.headingUp ? "צפון ↑" : "כיוון הצילום ↑";
-  $("northArrow").style.transform = `rotate(${state.headingUp ? -shotHeading() : 0}deg)`;
+  state.progRot = true;
+  try { state.map.setBearing(MAP_BEARING_SIGN * h); } finally { state.progRot = false; }
+  updateNorthArrow();
+  refreshTiles();
 }
-const MAP_BEARING_SIGN = -1;   // verified in the browser: with this sign the shooting direction is at the top of the map
+// after a rotation or a size change the rotated corners can stay grey until tiles are requested again
+function refreshTiles() {
+  clearTimeout(state.tileT);
+  state.tileT = setTimeout(() => state.map && state.map.fire("moveend"), 250);
+}
+function mapHeading() { return state.map && state.map.getBearing ? ((MAP_BEARING_SIGN * state.map.getBearing()) % 360 + 360) % 360 : 0; }
+function updateNorthArrow() { $("northArrow").style.transform = `rotate(${-mapHeading()}deg)`; }
+function mapModeUi() {
+  const ok = !!(state.map && state.map.setBearing);
+  $("mapNorth").textContent = ok ? MODE_LABEL[state.mapMode] : "המפה לא נטענה עם סיבוב";
+  $("rotL").style.display = $("rotR").style.display = ok ? "" : "none";
+}
+function applyMapBearing() {
+  mapModeUi();
+  if (state.mapMode === "shot") setMapHeading(shotHeading());
+  else if (state.mapMode === "north") setMapHeading(0);
+  else if (state.mapMode === "live") liveTick(true);
+}
+// heading the phone is pointing to. Uses top-edge + back-camera directions together, so it works both when
+// the phone is held upright (camera forward) and when it is tilted down to look at the map.
+function liveHeading() {
+  const now = performance.now(), use = state.orient.filter(o => now - o.t < 400);
+  if (!use.length) return null;
+  let v = [0, 0, 0];
+  for (const o of use) { const a = mul(o.R, [0, 1, -1]); v = v.map((x, i) => x + a[i]); }
+  if (Math.hypot(v[0], v[1]) < 0.2 * use.length) return null;   // pointing straight up/down: no heading
+  return (bearingOf(v) + calibOffset() + 360) % 360;
+}
+function liveTick(force) {
+  if (state.mapMode !== "live" || !state.map || !$("result").classList.contains("on")) return;
+  if (!force && performance.now() - (state.mapTouchT || 0) < 700) return;   // finger on the map (or just lifted)
+  const h = liveHeading();
+  if (h == null) return;
+  if (force || Math.abs(angDiff(h, mapHeading())) > 1.5) setMapHeading(h);
+}
+setInterval(liveTick, 150);
 function drawSector(center, half) {
   const p = state.shot.pos, pts = [[p.lat, p.lon]];
   for (let a = -half; a <= half + 0.01; a += half / 8) pts.push(dest(p.lat, p.lon, center + a, SEARCH_M));
@@ -913,7 +974,7 @@ function drawCandPins() {
 }
 
 // ---------- field log: every shot is kept on the phone so it can be sent for analysis ----------
-const APP_VER = "6";
+const APP_VER = "7";
 const LOG_KEY = "pl_log_v1", LOG_MAX = 40;
 state.log = [];
 try { state.log = JSON.parse(localStorage.getItem(LOG_KEY) || "[]"); } catch (e) {}
@@ -951,7 +1012,8 @@ function logChoice(c, confirmed) {
   const L_ = state.shot && state.shot.log;
   if (!L_) return;
   L_.chosen = { name: c.name, type: c.type, lat: r6(c.ll[0]), lon: r6(c.ll[1]), d: Math.round(c.d), b: r1(c.b), rank: state.cands.indexOf(c) + 1 || null, viaMap: !!c.viaMap,
-    tapLat: c.tapLL ? r6(c.tapLL[0]) : undefined, tapLon: c.tapLL ? r6(c.tapLL[1]) : undefined };
+    tapLat: c.tapLL ? r6(c.tapLL[0]) : undefined, tapLon: c.tapLL ? r6(c.tapLL[1]) : undefined,
+    mapRot: !!(state.map && state.map.setBearing), mapMode: state.mapMode, mapHdg: r1(mapHeading()) };
   if (confirmed) L_.confirmed = true;
   markDirty(L_);
   saveLog();
