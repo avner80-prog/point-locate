@@ -31,14 +31,26 @@
   #rotateWarn{position:absolute;inset:0;display:none;align-items:center;justify-content:center;background:#000d;font-size:18px;text-align:center;padding:24px}
 
   /* result */
-  #photoWrap{position:absolute;top:0;left:0;right:0;height:46%;background:#000}
+  #photoWrap{position:absolute;top:0;left:0;right:0;height:46%;background:#000;overflow:hidden;touch-action:none;transition:height .2s}
+  #photoInner{position:absolute;inset:0;transform-origin:0 0;will-change:transform}
   #photo{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;touch-action:none}
+  .ctrls{position:absolute;left:8px;bottom:44px;display:flex;flex-direction:column;gap:6px}
+  .ctrls button{width:40px;height:40px;padding:0;border-radius:50%;background:#000b;border:1px solid #fff3;font-size:20px;line-height:1}
+  #mapBox{position:relative;height:38%;min-height:150px;border-bottom:1px solid var(--line);transition:height .2s}
+  .mapbtn{position:absolute;top:8px;right:8px;z-index:500;background:#000c;border:1px solid #fff3;padding:6px 10px;font-size:13px}
+  #result.big-photo #photoWrap{height:72%}
+  #result.big-photo #sheet{top:72%}
+  #result.big-photo #mapBox{display:none}
+  #result.big-map #photoWrap{height:26%}
+  #result.big-map #sheet{top:26%}
+  #result.big-map #mapBox{height:62%}
   #photoHint{position:absolute;bottom:8px;left:0;right:0;text-align:center;pointer-events:none}
   #photoHint span{background:#000b;padding:6px 12px;border-radius:999px;font-size:14px}
   #tapMark{position:absolute;width:22px;height:22px;margin:-11px 0 0 -11px;border:3px solid var(--accent);border-radius:50%;box-shadow:0 0 0 2px #000a;display:none;pointer-events:none}
   #back{position:absolute;top:calc(env(safe-area-inset-top) + 8px);right:8px;background:#000a;padding:8px 12px;font-size:14px}
   #sheet{position:absolute;top:46%;left:0;right:0;bottom:0;display:flex;flex-direction:column;background:var(--bg)}
-  #map{height:38%;min-height:150px;border-bottom:1px solid var(--line)}
+  #map{position:absolute;inset:0}
+  #sheet{transition:top .2s}
   #list{flex:1;overflow:auto;padding:8px 10px calc(env(safe-area-inset-bottom) + 10px)}
   #status{color:var(--muted);padding:10px 6px;text-align:center}
   .cand{display:flex;align-items:center;gap:10px;width:100%;text-align:right;margin:6px 0;padding:10px 12px;background:var(--panel);border:1px solid var(--line)}
@@ -98,13 +110,20 @@
 
 <section id="result" class="screen">
   <div id="photoWrap">
-    <canvas id="photo"></canvas>
-    <div id="tapMark"></div>
-    <div id="photoHint"><span id="photoHintText">הקש על מה שמעניין אותך</span></div>
+    <div id="photoInner">
+      <canvas id="photo"></canvas>
+      <div id="tapMark"></div>
+    </div>
+    <div id="photoHint"><span id="photoHintText">הגדל באצבעות, ואז הקש על המטרה</span></div>
     <button id="back">צילום חדש</button>
+    <div class="ctrls" id="photoCtrls">
+      <button id="zIn" aria-label="הגדל">＋</button>
+      <button id="zOut" aria-label="הקטן">－</button>
+      <button id="photoBig" aria-label="תמונה גדולה">⤢</button>
+    </div>
   </div>
   <div id="sheet">
-    <div id="map"></div>
+    <div id="mapBox"><div id="map"></div><button id="mapBig" class="mapbtn" aria-label="מפה גדולה">⤢ מפה</button></div>
     <div id="list">
       <div id="status">טוען את המקומות מסביב…</div>
       <div id="cands"></div>
@@ -299,7 +318,8 @@ function pixelRay(shot, u, v) {
 function startResult(shot) {
   state.shot = shot; state.feats = null; state.cands = []; state.sel = null; state.tap = null;
   $("tapMark").style.display = "none"; $("cands").innerHTML = ""; $("detail").style.display = "none";
-  $("photoHintText").textContent = "הקש על מה שמעניין אותך";
+  $("photoHintText").textContent = "הגדל באצבעות, ואז הקש על המטרה";
+  resetZoom();
   show("result");
   initMap();
   const center = pixelRay(shot, shot.w / 2, shot.h / 2);
@@ -625,19 +645,97 @@ function weightOf(t) {
   if (t.building) return 0.4;
   return 0;
 }
-// ---------- tap -> candidates ----------
-$("photo").addEventListener("click", ev => {
+// ---------- photo zoom (pinch / drag / double-tap / buttons) and tap -> candidates ----------
+// Far targets are a few pixels wide in a wide photo, so the user zooms in before tapping.
+const zoom = { z: 1, tx: 0, ty: 0 };
+const Z_MAX = 8;
+function applyZoom() {
+  const W = $("photoWrap").clientWidth, H = $("photoWrap").clientHeight;
+  zoom.z = Math.max(1, Math.min(Z_MAX, zoom.z));
+  zoom.tx = Math.min(0, Math.max(W - W * zoom.z, zoom.tx));
+  zoom.ty = Math.min(0, Math.max(H - H * zoom.z, zoom.ty));
+  $("photoInner").style.transform = `translate(${zoom.tx}px,${zoom.ty}px) scale(${zoom.z})`;
+  $("tapMark").style.transform = `scale(${1 / zoom.z})`;
+}
+function zoomAt(newZ, cx, cy) {   // keep the content under (cx,cy) (relative to photoWrap) in place
+  const px = (cx - zoom.tx) / zoom.z, py = (cy - zoom.ty) / zoom.z;
+  zoom.z = Math.max(1, Math.min(Z_MAX, newZ));
+  zoom.tx = cx - px * zoom.z; zoom.ty = cy - py * zoom.z;
+  applyZoom();
+}
+function resetZoom() { zoom.z = 1; zoom.tx = 0; zoom.ty = 0; applyZoom(); }
+$("zIn").onclick = () => { const w = $("photoWrap"); zoomAt(zoom.z * 2, w.clientWidth / 2, w.clientHeight / 2); };
+$("zOut").onclick = () => { const w = $("photoWrap"); zoomAt(zoom.z / 2, w.clientWidth / 2, w.clientHeight / 2); };
+$("photoBig").onclick = () => { $("result").classList.remove("big-map"); $("result").classList.toggle("big-photo"); setTimeout(() => { applyZoom(); state.map && state.map.invalidateSize(); }, 220); };
+$("mapBig").onclick = () => { $("result").classList.remove("big-photo"); $("result").classList.toggle("big-map"); $("mapBig").textContent = $("result").classList.contains("big-map") ? "⤡ מפה" : "⤢ מפה"; for (const t of [220, 450]) setTimeout(() => state.map && state.map.invalidateSize(), t); };
+
+const ptrs = new Map();
+let gest = null, lastTap = null;
+const wrapXY = ev => { const r = $("photoWrap").getBoundingClientRect(); return [ev.clientX - r.left, ev.clientY - r.top]; };
+$("photoWrap").addEventListener("pointerdown", ev => {
+  if (ev.target.closest("button")) return;
+  $("photoWrap").setPointerCapture(ev.pointerId);
+  ptrs.set(ev.pointerId, wrapXY(ev));
+  if (ptrs.size === 1) gest = { mode: "tap", start: wrapXY(ev), t: performance.now(), tx: zoom.tx, ty: zoom.ty };
+  else if (ptrs.size === 2) {
+    const [a, b] = [...ptrs.values()];
+    gest = { mode: "pinch", d0: Math.hypot(a[0] - b[0], a[1] - b[1]), z0: zoom.z, mid0: [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2], tx: zoom.tx, ty: zoom.ty };
+  }
+});
+$("photoWrap").addEventListener("pointermove", ev => {
+  if (!ptrs.has(ev.pointerId) || !gest) return;
+  ptrs.set(ev.pointerId, wrapXY(ev));
+  if (gest.mode === "pinch" && ptrs.size >= 2) {
+    const [a, b] = [...ptrs.values()];
+    const d = Math.hypot(a[0] - b[0], a[1] - b[1]), mid = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
+    const p = [(gest.mid0[0] - gest.tx) / gest.z0, (gest.mid0[1] - gest.ty) / gest.z0];
+    zoom.z = Math.max(1, Math.min(Z_MAX, gest.z0 * d / gest.d0));
+    zoom.tx = mid[0] - p[0] * zoom.z; zoom.ty = mid[1] - p[1] * zoom.z;
+    applyZoom();
+  } else if (gest.mode !== "pinch") {
+    const [x, y] = wrapXY(ev), dx = x - gest.start[0], dy = y - gest.start[1];
+    if (gest.mode === "tap" && Math.hypot(dx, dy) > 10) gest.mode = "pan";
+    if (gest.mode === "pan") { zoom.tx = gest.tx + dx; zoom.ty = gest.ty + dy; applyZoom(); }
+  }
+});
+function endPtr(ev) {
+  if (!ptrs.has(ev.pointerId)) return;
+  ptrs.delete(ev.pointerId);
+  if (gest && gest.mode === "tap" && ptrs.size === 0 && performance.now() - gest.t < 600) {
+    const now = performance.now(), [x, y] = gest.start;
+    if (lastTap && now - lastTap.t < 320 && Math.hypot(x - lastTap.x, y - lastTap.y) < 40) {
+      zoomAt(zoom.z < 2.5 ? zoom.z * 3 : 1, x, y);   // double tap: zoom in here (or back out)
+      lastTap = null;
+    } else {
+      lastTap = { t: now, x, y };
+      tapPhoto(ev.clientX, ev.clientY);
+    }
+  }
+  if (ptrs.size === 0) gest = null;
+  else if (gest && gest.mode === "pinch") gest = { mode: "done" };   // one finger left after a pinch: ignore it
+}
+$("photoWrap").addEventListener("pointerup", endPtr);
+$("photoWrap").addEventListener("pointercancel", endPtr);
+$("photoWrap").addEventListener("wheel", ev => { ev.preventDefault(); const [x, y] = wrapXY(ev); zoomAt(zoom.z * (ev.deltaY < 0 ? 1.25 : 0.8), x, y); }, { passive: false });
+
+function tapPhoto(clientX, clientY) {
   if (!state.shot) return;
-  const c = $("photo"), r = c.getBoundingClientRect();
+  const c = $("photo"), r = c.getBoundingClientRect();   // includes the zoom transform
   const scale = Math.min(r.width / c.width, r.height / c.height);
   const ox = (r.width - c.width * scale) / 2, oy = (r.height - c.height * scale) / 2;
-  const u = (ev.clientX - r.left - ox) / scale, v = (ev.clientY - r.top - oy) / scale;
+  const u = (clientX - r.left - ox) / scale, v = (clientY - r.top - oy) / scale;
   if (u < 0 || v < 0 || u > c.width || v > c.height) return;
-  const m = $("tapMark"); m.style.left = (ev.clientX - r.left) + "px"; m.style.top = (ev.clientY - r.top) + "px"; m.style.display = "block";
+  placeTapMark(u, v);
   state.tap = { u, v };
-  $("photoHintText").textContent = "אפשר להקיש שוב כדי לבחור נקודה אחרת";
+  $("photoHintText").textContent = "אפשר להקיש שוב כדי לתקן";
   runTap(u, v);
-});
+}
+// marker lives inside the zoomed layer, in un-zoomed coordinates
+function placeTapMark(u, v) {
+  const c = $("photo"), W = $("photoInner").clientWidth, H = $("photoInner").clientHeight;
+  const s0 = Math.min(W / c.width, H / c.height), ox = (W - c.width * s0) / 2, oy = (H - c.height * s0) / 2;
+  const m = $("tapMark"); m.style.left = (ox + u * s0) + "px"; m.style.top = (oy + v * s0) + "px"; m.style.display = "block";
+}
 
 function runTap(u, v) {
   const ray = pixelRay(state.shot, u, v);
@@ -719,7 +817,7 @@ function selectCand(c) {
 function initMap() {
   const me = [state.shot.pos.lat, state.shot.pos.lon];
   if (!state.map) {
-    state.map = L.map("map", { zoomControl: false, attributionControl: true });
+    state.map = L.map("map", { zoomControl: true, attributionControl: true });
     const osm = L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 19, attribution: "© OpenStreetMap" });
     const sat = L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}", { maxZoom: 19, attribution: "Imagery © Esri" });
     sat.addTo(state.map);
@@ -778,7 +876,7 @@ function drawCandPins() {
 }
 
 // ---------- field log: every shot is kept on the phone so it can be sent for analysis ----------
-const APP_VER = "4";
+const APP_VER = "5";
 const LOG_KEY = "pl_log_v1", LOG_MAX = 40;
 state.log = [];
 try { state.log = JSON.parse(localStorage.getItem(LOG_KEY) || "[]"); } catch (e) {}
