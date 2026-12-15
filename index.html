@@ -38,6 +38,7 @@
   .ctrls button{width:40px;height:40px;padding:0;border-radius:50%;background:#000b;border:1px solid #fff3;font-size:20px;line-height:1}
   #mapBox{position:relative;height:38%;min-height:150px;border-bottom:1px solid var(--line);transition:height .2s}
   .mapbtn{position:absolute;top:8px;right:8px;z-index:500;background:#000c;border:1px solid #fff3;padding:6px 10px;font-size:13px}
+  #northArrow{position:absolute;bottom:26px;right:10px;z-index:500;width:30px;height:38px;border-radius:15px;background:#000c;border:1px solid #fff3;color:#ff5a5a;font:700 11px/1.1 system-ui;text-align:center;padding-top:4px;pointer-events:none;transition:transform .3s}
   #result.big-photo #photoWrap{height:72%}
   #result.big-photo #sheet{top:72%}
   #result.big-photo #mapBox{display:none}
@@ -123,7 +124,9 @@
     </div>
   </div>
   <div id="sheet">
-    <div id="mapBox"><div id="map"></div><button id="mapBig" class="mapbtn" aria-label="מפה גדולה">⤢ מפה</button></div>
+    <div id="mapBox"><div id="map"></div><button id="mapBig" class="mapbtn" aria-label="מפה גדולה">⤢ מפה</button>
+      <button id="mapNorth" class="mapbtn" style="top:44px">צפון ↑</button>
+      <div id="northArrow" title="צפון">N<br>▲</div></div>
     <div id="list">
       <div id="status">טוען את המקומות מסביב…</div>
       <div id="cands"></div>
@@ -146,6 +149,7 @@
 <div id="toast"></div>
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/leaflet-rotate@0.6.2/dist/leaflet-rotate.js"></script>
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
@@ -210,7 +214,9 @@ const dirName = b => DIRS[Math.round(b / 45) % 8];
 // Phone compasses usually carry a fairly constant offset (field test 2026-12-15: ~+15° on the user's phone).
 // Each confirmed answer gives one sample (true bearing − raw compass bearing); the offset is the MEDIAN of the
 // last samples, kept on the phone for weeks, so one wrong confirmation cannot throw it off.
-const CALIB_KEY = "pl_calib_v2", CALIB_KEEP = 10, CALIB_MAX_AGE = 60 * 864e5;
+// Field test 2 showed the offset is NOT stable between sessions (+15° in the morning, ~+1.5° an hour later,
+// probably after a figure-8 recalibration), so only recent samples count.
+const CALIB_KEY = "pl_calib_v2", CALIB_KEEP = 5, CALIB_MAX_AGE = 3 * 3600e3;
 try { localStorage.removeItem("pl_calib"); } catch (e) {}
 function median(a) { const s = [...a].sort((x, y) => x - y), m = s.length >> 1; return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2; }
 function loadCalib() {
@@ -235,7 +241,7 @@ function calibOffset() { return state.calib ? state.calib.offset : 0; }
 // returns a message for the user
 function addCalibSample(rawDelta) {
   const prev = state.calib ? state.calib.samples : [];
-  if (prev.length >= 2 && Math.abs(angDiff(rawDelta, median(prev.map(s => s.d)))) > 20) return "התשובה רחוקה מדי מהכיוון הצפוי, לא שיניתי את הכיול";
+  if (prev.length >= 2 && Math.abs(angDiff(rawDelta, median(prev.map(s => s.d)))) > 25) return "התשובה רחוקה מדי מהכיוון הצפוי, לא שיניתי את הכיול";
   if (!prev.length && Math.abs(rawDelta) > 45) return "הסטייה גדולה מדי (מעל 45°), לא כיילתי. נסה לכייל את המצפן בתנועת שמונה.";
   const samples = prev.concat({ d: +rawDelta.toFixed(1), t: Date.now() }).slice(-CALIB_KEEP);
   const before = calibOffset();
@@ -588,17 +594,28 @@ function bonusOf(f) { return f.w >= 3 ? 0.8 : f.w >= 2 ? 0.25 : f.w >= 1 ? 0.15 
 const DIST_SCALE_M = 1500;
 const distPrior = d => 1 / (1 + (d / DIST_SCALE_M) ** 2);
 const visFactor = m => m == null ? 1 : 1 / (1 + Math.exp(-(m + 0.3) / 0.25));   // ~1 when clearly visible, ~0 when hidden
+// Field test 2 (2026-12-15): for targets across the valley (700-1100 m) the point where the tapped line of
+// sight meets the terrain was 4-20% off in distance, even where the map has no buildings. So when that point
+// is far enough to be trustworthy (> 300 m), it is offered first, and buildings at a matching distance are favoured.
+const GROUND_TRUST_M = 300, RANGE_LOG_SIGMA = 0.25;
 function rankAlongRay(targets, rayBrg, opts = {}) {
   const ranked = rankAlongRayRaw(targets, rayBrg);
   const me = opts.me;
+  const g = me && opts.elev != null && opts.elev < 0.5 ? groundHit(me, rayBrg, opts.elev) : null;
+  // a building squarely on the line and much nearer than the terrain point blocks the view to it
+  const blocker = g && ranked.find(c => c.k === 0 && Math.abs(c.off) <= 1 && c.d < 0.75 * g.r);
+  const trustG = g && g.r >= GROUND_TRUST_M && !blocker;
   for (const c of ranked) {
     c.vis = me ? visMargin(me, c.ll, c.poly ? 6 : 4) : null;
     c.score *= distPrior(c.d) * visFactor(c.vis);
+    if (trustG) c.score *= 0.3 + 0.7 * Math.exp(-0.5 * (Math.log(c.d / g.r) / RANGE_LOG_SIGMA) ** 2);
   }
-  // a tap on open ground: offer the point where the line of sight meets the terrain
-  if (me && opts.elev != null && opts.elev < 0.5) {
-    const g = groundHit(me, rayBrg, opts.elev);
-    if (g && g.r > 120) ranked.push({ id: "ground", ll: g.ll, t: {}, w: 0, d: g.r, b: rayBrg, name: "", type: "נקודה בשטח (מרחק משוער)", ground: true, k: -1, off: 0, dev: 0, score: 0.45 * distPrior(g.r) });
+  if (g && g.r > 120) {
+    // distance band if the tilt reading is off by ±1°
+    const near = groundHit(me, rayBrg, opts.elev - 1), far = groundHit(me, rayBrg, opts.elev + 1);
+    ranked.push({ id: "ground", ll: g.ll, t: {}, w: 0, d: g.r, b: rayBrg, name: "", ground: true, k: -1, off: 0, dev: 0,
+      type: "הנקודה שהצבעת עליה בשטח", band: [near ? near.r : null, far ? far.r : null],
+      score: trustG ? 1.2 : 0.45 * distPrior(g.r) });
   }
   return ranked.sort((a, b) => b.score - a.score);
 }
@@ -668,6 +685,8 @@ $("zIn").onclick = () => { const w = $("photoWrap"); zoomAt(zoom.z * 2, w.client
 $("zOut").onclick = () => { const w = $("photoWrap"); zoomAt(zoom.z / 2, w.clientWidth / 2, w.clientHeight / 2); };
 $("photoBig").onclick = () => { $("result").classList.remove("big-map"); $("result").classList.toggle("big-photo"); setTimeout(() => { applyZoom(); state.map && state.map.invalidateSize(); }, 220); };
 $("mapBig").onclick = () => { $("result").classList.remove("big-photo"); $("result").classList.toggle("big-map"); $("mapBig").textContent = $("result").classList.contains("big-map") ? "⤡ מפה" : "⤢ מפה"; for (const t of [220, 450]) setTimeout(() => state.map && state.map.invalidateSize(), t); };
+
+$("mapNorth").onclick = () => { state.headingUp = !state.headingUp; applyMapBearing(); };
 
 const ptrs = new Map();
 let gest = null, lastTap = null;
@@ -751,6 +770,11 @@ function runTap(u, v) {
   logTap(u, v, ray);
 }
 
+function bandText(c) {
+  if (!c.band) return "";
+  const [a, b] = c.band;
+  return a && b ? `בערך ${fmtDist(a)}–${fmtDist(b)}` : a ? `לפחות ${fmtDist(a)}` : "";
+}
 function renderCands() {
   const box = $("cands"); box.innerHTML = "";
   state.cands.forEach((c, i) => {
@@ -758,7 +782,8 @@ function renderCands() {
     b.className = "cand" + (state.sel === c ? " sel" : "");
     b.innerHTML = `<span class="num">${i + 1}</span><span class="main"><div class="name"></div><div class="sub"></div></span><span class="dist">${fmtDist(c.d)}</span>`;
     b.querySelector(".name").textContent = c.name ? `${c.type} · ${c.name}` : c.type;
-    b.querySelector(".sub").textContent = `${dirName(c.b)} · ${Math.round(c.b)}°` + (c.k === 0 ? " · ראשון בקו הראייה" : c.k > 0 ? ` · ${c.k} מבנים לפניו` : "");
+    b.querySelector(".sub").textContent = c.ground ? `לפי זווית ההקשה ומודל השטח · ${bandText(c)}` :
+      `${dirName(c.b)} · ${Math.round(c.b)}°` + (c.k === 0 ? " · ראשון בקו הראייה" : c.k > 0 ? ` · ${c.k} מבנים לפניו` : "");
     b.onclick = () => selectCand(c);
     box.appendChild(b);
   });
@@ -778,7 +803,7 @@ function selectCand(c) {
   d.innerHTML = `
     <h2></h2><div class="sub"></div>
     <div class="kv">
-      <div>מרחק</div><div>${fmtDist(dist(me, c.ll))}</div>
+      <div>מרחק</div><div>${fmtDist(dist(me, c.ll))}${c.ground && bandText(c) ? ` (${bandText(c)})` : ""}</div>
       <div>כיוון</div><div>${dirName(brg(me, c.ll))} (${Math.round(brg(me, c.ll))}°)</div>
       <div>נ"צ</div><div dir="ltr" style="text-align:right">${lat}, ${lon}</div>
       ${c.t && (c.t["addr:street"] || c.t["addr:city"]) ? `<div>כתובת</div><div class="addr"></div>` : ""}
@@ -817,7 +842,9 @@ function selectCand(c) {
 function initMap() {
   const me = [state.shot.pos.lat, state.shot.pos.lon];
   if (!state.map) {
-    state.map = L.map("map", { zoomControl: true, attributionControl: true });
+    // rotatable map (leaflet-rotate): by default the shooting direction points UP, so left/right on the map
+    // match left/right in the photo. Rotation by fingers is off so it cannot get turned by accident.
+    state.map = L.map("map", { zoomControl: true, attributionControl: true, rotate: true, bearing: 0, touchRotate: false, shiftKeyRotate: false, rotateControl: false });
     const osm = L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 19, attribution: "© OpenStreetMap" });
     const sat = L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}", { maxZoom: 19, attribution: "Imagery © Esri" });
     sat.addTo(state.map);
@@ -838,8 +865,18 @@ function initMap() {
   state.layers = {};
   state.layers.me = L.marker(me, { icon: L.divIcon({ className: "", html: '<div class="me"></div>', iconSize: [14, 14] }) }).addTo(state.map);
   state.map.setView(me, 15);
+  applyMapBearing();
   setTimeout(() => state.map.invalidateSize(), 50);
 }
+state.headingUp = true;
+function shotHeading() { return state.shot ? pixelRay(state.shot, state.shot.w / 2, state.shot.h / 2).brg : 0; }
+function applyMapBearing() {
+  if (!state.map || !state.map.setBearing) return;
+  state.map.setBearing(state.headingUp ? MAP_BEARING_SIGN * shotHeading() : 0);
+  $("mapNorth").textContent = state.headingUp ? "צפון ↑" : "כיוון הצילום ↑";
+  $("northArrow").style.transform = `rotate(${state.headingUp ? -shotHeading() : 0}deg)`;
+}
+const MAP_BEARING_SIGN = -1;   // verified in the browser: with this sign the shooting direction is at the top of the map
 function drawSector(center, half) {
   const p = state.shot.pos, pts = [[p.lat, p.lon]];
   for (let a = -half; a <= half + 0.01; a += half / 8) pts.push(dest(p.lat, p.lon, center + a, SEARCH_M));
@@ -876,7 +913,7 @@ function drawCandPins() {
 }
 
 // ---------- field log: every shot is kept on the phone so it can be sent for analysis ----------
-const APP_VER = "5";
+const APP_VER = "6";
 const LOG_KEY = "pl_log_v1", LOG_MAX = 40;
 state.log = [];
 try { state.log = JSON.parse(localStorage.getItem(LOG_KEY) || "[]"); } catch (e) {}
