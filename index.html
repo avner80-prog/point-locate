@@ -116,6 +116,7 @@
     <span class="chip" id="chipMap">מפה: ממתין</span>
     <span class="chip" id="chipCal" style="display:none"></span>
     <span class="chip" id="chipAnc" style="display:none"></span>
+    <span class="chip" id="chipSky" style="display:none"></span>
   </div>
   <div id="crosshair"></div>
   <button id="shoot" aria-label="צלם"></button>
@@ -341,7 +342,8 @@ $("shoot").onclick = () => {
   const oriSamples = state.orient.filter(o => performance.now() - o.t < 800).length;
   const nowP = performance.now(), lastRel = state.orientRel[state.orientRel.length - 1];
   const relSamples = state.orientRel.filter(o => nowP - o.t < 800).length, relAgeMs = lastRel ? Math.round(nowP - lastRel.t) : null;
-  startResult({ R, Rrel: averagedRotation(state.orientRel), t: Date.now(), pos: { ...state.pos }, w: c.width, h: c.height, oriSamples, relSamples, relAgeMs });
+  let sweep = null; try { sweep = trkShotFix(R); } catch (e) {}
+  startResult({ R, Rrel: averagedRotation(state.orientRel), t: Date.now(), pos: { ...state.pos }, w: c.width, h: c.height, oriSamples, relSamples, relAgeMs, sweep });
 };
 $("back").onclick = () => { state.shot = null; show(new URLSearchParams(location.search).has("sim") ? "sim" : "cam"); };
 
@@ -896,7 +898,13 @@ function sessFresh(pos) {
   return s && Date.now() - s.t < SESS_MAX_MS && dist(s.pos, [pos.lat, pos.lon]) < 300;
 }
 function applySession(sh) {
-  if (sh.anchor || !sessFresh(sh.pos)) return;
+  if (sh.anchor) return;
+  if (sh.sweep) {   // turn followed by the camera since the sun/moon lock: the best we have
+    sh.anchor = { how: "sweep", ...sh.sweep, carryOff: state.sess ? state.sess.off : null, fix: +angDiff(sh.sweep.off, calibOffset()).toFixed(1) };
+    $("anchorBtn").classList.add("on");
+    return;
+  }
+  if (!sessFresh(sh.pos)) return;
   const s = state.sess;
   const gyroOff = sh.Rrel && s.phi != null ? +angDiff(bearingOf(mul(sh.Rrel, HV)) + s.phi, bearingOf(mul(sh.R, HV))).toFixed(2) : null;
   sh.anchor = { how: "carry", name: s.name, from: s.how, ageS: Math.round((Date.now() - s.t) / 1000), off: s.off, gyroOff, fix: 0 };
@@ -905,7 +913,9 @@ function applySession(sh) {
 }
 function updateSessChip() {
   const ch = $("chipAnc");
-  if (state.sess && Date.now() - state.sess.t < SESS_MAX_MS) { ch.style.display = ""; ch.className = "chip ok"; ch.textContent = `⚓ נעול לפי ${state.sess.name || "עוגן"} · ${Math.round((Date.now() - state.sess.t) / 60000)} דק'`; }
+  let tracking = false; try { tracking = trk.st === "track"; } catch (e) {}   // (trk is declared further down)
+  if (tracking) ch.style.display = "none";   // the 🎯 chip says it already
+  else if (state.sess && Date.now() - state.sess.t < SESS_MAX_MS) { ch.style.display = ""; ch.className = "chip ok"; ch.textContent = `⚓ נעול לפי ${state.sess.name || "עוגן"} · ${Math.round((Date.now() - state.sess.t) / 60000)} דק'`; }
   else ch.style.display = "none";
 }
 setInterval(updateSessChip, 20000);
@@ -966,14 +976,14 @@ function projectDir(shot, az, el) {
 // direction-dependent: -7° towards NW, +17° towards SW at the same spot -> magnetic interference). The tilt is
 // reliable, so we look for the brightest blob in a band at the sun's predicted height, anywhere across the photo.
 const SUN_CENTER_MAX_DEG = 4;
-function detectSun(shot, sun) {
+function detectSun(shot, sun, src = $("photo")) {
   if (sun.el < 1) return null;
   const f = focalPx(shot);
   // predicted row of the sun: project with the photo's own heading so it lands horizontally near the middle
   const p = projectDir({ ...shot, anchor: { off: angDiff(sun.az, bearingOf(mul(shot.R, [0, 0, -1]))) } }, sun.az, sun.el);
-  if (!p) return null;
-  const src = $("photo"), k = Math.max(1, Math.round(Math.max(src.width, src.height) / 480));
-  const w = Math.round(src.width / k), h = Math.round(src.height / k);
+  if (!p || p.u <= 0 || p.v <= 0 || p.u >= shot.w || p.v >= shot.h) return null;   // outside the picture (projectDir clamps to the edge)
+  const k = Math.max(1, Math.round(Math.max(shot.w, shot.h) / 480));
+  const w = Math.round(shot.w / k), h = Math.round(shot.h / k);
   const cv = document.createElement("canvas"); cv.width = w; cv.height = h;
   const g = cv.getContext("2d", { willReadFrequently: true }); g.drawImage(src, 0, 0, w, h);
   const band = f * Math.tan(5 * D2R) / k, v0 = Math.max(0, Math.floor(p.v / k - band)), v1 = Math.min(h, Math.ceil(p.v / k + band));
@@ -1014,7 +1024,7 @@ function autoSunAnchor(sh) {
   const f = focalPx(sh), offC = Math.atan(Math.abs(s.u - sh.w / 2) / f) * R2D;   // sideways offset is what biases the heading
   if (offC > SUN_CENTER_MAX_DEG) {
     placeAt($("anchorMark"), s.u, s.v); $("anchorMark").style.display = "block"; $("anchorMark").classList.add("pending");
-    hint(`${ic} ${nm} רחוק/ה מהמרכז. לנעילה מדויקת צלם שוב כש${nm} בצלב`);
+    hint(`${ic} ${nm} ${body.key === "sun" ? "רחוקה" : "רחוק"} מהמרכז. לנעילה מדויקת צלם שוב כש${nm} בצלב`);
     toast(`זיהיתי את ${nm}, אבל רחוק מהמרכז. צלם שוב כש${nm} בצלב שבאמצע המסך.`);
     ensureLog(sh); sh.log.sunSeen = { body: body.key, u: Math.round(s.u), v: Math.round(s.v), az: r1(s.az), el: r1(s.el), offC: r1(offC), rawBrg: r1(pixelRay(sh, s.u, s.v).rawBrg) }; markDirty(sh.log); saveLog();
     return;
@@ -1023,6 +1033,262 @@ function autoSunAnchor(sh) {
   setAnchorBrg(s.u, s.v, s.az, Infinity, nm, body.key + "-auto");
   toast(`${ic} זיהיתי את ${nm}. המצפן טעה ב-${Math.abs(fixAbs).toFixed(0)}°, תיקנתי. הכיוון נעול גם לצילומים הבאים`);
 }
+
+// ---------- live sweep: lock on the sun/moon in the live view, then follow the turn with the image itself ----------
+// Field tests 2026-12-15: the compass jumps ±3° between shots seconds apart, and the phone's gyro stream tracked
+// turns badly (up to 14° off in a 34° turn). The camera itself is a far better rotation sensor: while the user turns
+// from the sun/moon to the target, distant scenery moves across the frame by exactly the turn angle.
+// Flow for the user: aim at the moon (phone vibrates, "locked"), turn slowly to the target, shoot. Nothing else.
+const TRK_W = 240, TRK_PH = 6, TRK_PS = 13, TRK_SEARCH = 7, TRK_MIN_NCC = 0.85, FSCALE_KEY = "pl_fscale";
+const FWD = [0, 0, -1];
+const trk = { st: "idle", key: null, M: null, Rc: null, lastT: 0, lastDetect: 0, lock: null, segs: 0, nIn: 0, vibrated: false };
+const mm = (A, B) => A.map(r => [0, 1, 2].map(j => r[0] * B[0][j] + r[1] * B[1][j] + r[2] * B[2][j]));
+const tr3 = A => [0, 1, 2].map(i => [A[0][i], A[1][i], A[2][i]]);
+const I3 = () => [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
+function Rb(off) { const c = Math.cos(off * D2R), s = Math.sin(off * D2R); return [[c, s, 0], [-s, c, 0], [0, 0, 1]]; }   // turns bearings by +off
+function rodrigues(w) {
+  const th = Math.hypot(...w); if (th < 1e-12) return I3();
+  const k = w.map(x => x / th), c = Math.cos(th), s = Math.sin(th), v = 1 - c;
+  return [[c + k[0] * k[0] * v, k[0] * k[1] * v - k[2] * s, k[0] * k[2] * v + k[1] * s],
+          [k[1] * k[0] * v + k[2] * s, c + k[1] * k[1] * v, k[1] * k[2] * v - k[0] * s],
+          [k[2] * k[0] * v - k[1] * s, k[2] * k[1] * v + k[0] * s, c + k[2] * k[2] * v]];
+}
+function inv3(m) {
+  const [a, b, c] = m[0], [d, e, f] = m[1], [g, h, i] = m[2];
+  const A = e * i - f * h, B = -(d * i - f * g), C = d * h - e * g, det = a * A + b * B + c * C;
+  if (Math.abs(det) < 1e-12) return null;
+  return [[A / det, -(b * i - c * h) / det, (b * f - c * e) / det], [B / det, (a * i - c * g) / det, -(a * f - c * d) / det], [C / det, -(a * h - b * g) / det, (a * e - b * d) / det]];
+}
+// rotation M with b ≈ M·a (unit rays), Gauss-Newton from a starting guess
+function fitRotation(A, B, M0) {
+  let M = M0;
+  for (let it = 0; it < 4; it++) {
+    const H = [[0, 0, 0], [0, 0, 0], [0, 0, 0]], g = [0, 0, 0];
+    for (let i = 0; i < A.length; i++) {
+      const c = mul(M, A[i]), r = [B[i][0] - c[0], B[i][1] - c[1], B[i][2] - c[2]], x = cross(c, r);
+      for (let p = 0; p < 3; p++) { g[p] += x[p]; for (let q = 0; q < 3; q++) H[p][q] += (p === q ? 1 : 0) - c[p] * c[q]; }
+    }
+    const Hi = inv3(H); if (!Hi) return null;
+    const d = mul(Hi, g);
+    M = mm(rodrigues(d), M);
+    if (Math.hypot(...d) < 1e-7) break;
+  }
+  return M;
+}
+const angBetween = (a, b) => Math.acos(Math.max(-1, Math.min(1, a[0] * b[0] + a[1] * b[1] + a[2] * b[2]))) * R2D;
+function loadFScale() { try { return JSON.parse(localStorage.getItem(FSCALE_KEY) || "[]"); } catch (e) { return []; } }
+function fScale() { const a = loadFScale().map(s => s.v); return a.length >= 3 ? Math.max(0.85, Math.min(1.15, median(a))) : 1; }
+function trkCam(tw, th, vw, vh) { return { tw, th, f: focalPx({ w: vw, h: vh }) * (tw / vw) * fScale() }; }
+const trkRay = (cam, x, y) => norm([(x - cam.tw / 2) / cam.f, (cam.th / 2 - y) / cam.f, -1]);
+function trkPix(cam, d) { if (d[2] > -0.05) return null; return [cam.tw / 2 + cam.f * d[0] / -d[2], cam.th / 2 - cam.f * d[1] / -d[2]]; }
+
+let trkCv = null, trkCtx = null;
+function grabGray(src, tw, th) {
+  if (!trkCv) { trkCv = document.createElement("canvas"); trkCtx = trkCv.getContext("2d", { willReadFrequently: true }); }
+  if (trkCv.width !== tw || trkCv.height !== th) { trkCv.width = tw; trkCv.height = th; }
+  trkCtx.drawImage(src, 0, 0, tw, th);
+  const d = trkCtx.getImageData(0, 0, tw, th).data, g = new Float32Array(tw * th);
+  for (let i = 0, j = 0; j < g.length; i += 4, j++) g[j] = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+  return g;
+}
+// key frame: up to 40 well-textured patches (corners, not plain edges) spread over the frame
+function makeKey(g, cam, R) {
+  const { tw, th } = cam, H = TRK_PH, NX = 6, NY = 11, m = H + TRK_SEARCH + 2, pts = [];
+  const cw = (tw - 2 * m) / NX, ch = (th - 2 * m) / NY;
+  for (let cy = 0; cy < NY; cy++) for (let cx = 0; cx < NX; cx++) {
+    let best = null;
+    for (let y = Math.round(m + cy * ch + 2); y < m + (cy + 1) * ch - 2; y += 3) for (let x = Math.round(m + cx * cw + 2); x < m + (cx + 1) * cw - 2; x += 3) {
+      let sxx = 0, syy = 0, sxy = 0;
+      for (let dy = -H; dy <= H; dy++) for (let dx = -H; dx <= H; dx++) {
+        const i = (y + dy) * tw + x + dx, gx = g[i + 1] - g[i - 1], gy = g[i + tw] - g[i - tw];
+        sxx += gx * gx; syy += gy * gy; sxy += gx * gy;
+      }
+      const tr = sxx + syy, s = tr / 2 - Math.sqrt(tr * tr / 4 - (sxx * syy - sxy * sxy));   // smaller eigenvalue
+      if (!best || s > best.s) best = { x, y, s };
+    }
+    if (best && best.s / (TRK_PS * TRK_PS) > 6) pts.push(best);
+  }
+  const patches = pts.map(p => {
+    const t = new Float32Array(TRK_PS * TRK_PS); let mean = 0, k = 0;
+    for (let dy = -H; dy <= H; dy++) for (let dx = -H; dx <= H; dx++) { t[k] = g[(p.y + dy) * tw + p.x + dx]; mean += t[k++]; }
+    mean /= t.length; let n2 = 0;
+    for (let i = 0; i < t.length; i++) { t[i] -= mean; n2 += t[i] * t[i]; }
+    return { x: p.x, y: p.y, ray: trkRay(cam, p.x, p.y), t, tn: Math.sqrt(n2) };
+  });
+  return { R, patches, cam };
+}
+// best normalised-correlation position of one patch near (px,py), with sub-pixel refinement
+function matchPatch(g, cam, p, px, py, S = TRK_SEARCH) {
+  const { tw, th } = cam, H = TRK_PH, n = TRK_PS * TRK_PS;
+  const x0 = Math.round(px), y0 = Math.round(py);
+  if (x0 - S - H - 1 < 0 || y0 - S - H - 1 < 0 || x0 + S + H + 1 >= tw || y0 + S + H + 1 >= th) return null;
+  const W = 2 * S + 1, sc = new Float32Array(W * W).fill(-1);
+  let bi = -1, bs = -2;
+  for (let sy = -S; sy <= S; sy++) for (let sx = -S; sx <= S; sx++) {
+    let s1 = 0, s2 = 0, st = 0, k = 0;
+    for (let dy = -H; dy <= H; dy++) { const row = (y0 + sy + dy) * tw + x0 + sx; for (let dx = -H; dx <= H; dx++) { const v = g[row + dx]; s1 += v; s2 += v * v; st += v * p.t[k++]; } }
+    const var_ = s2 - s1 * s1 / n; if (var_ <= 1e-6) continue;
+    const z = st / (p.tn * Math.sqrt(var_)), i = (sy + S) * W + sx + S; sc[i] = z;
+    if (z > bs) { bs = z; bi = i; }
+  }
+  if (bs < TRK_MIN_NCC) return null;
+  const bx = bi % W, by = (bi / W) | 0;
+  if (bx === 0 || by === 0 || bx === W - 1 || by === W - 1) return null;   // at the window edge: moved too fast
+  const para = (a, b, c) => { const d = a - 2 * b + c; return d < 0 ? 0.5 * (a - c) / d : 0; };
+  return [x0 + bx - S + para(sc[by * W + bx - 1], bs, sc[by * W + bx + 1]), y0 + by - S + para(sc[(by - 1) * W + bx], bs, sc[(by + 1) * W + bx])];
+}
+// one video frame: where did the key frame's patches go -> camera rotation since the key frame
+// rotation matrix -> axis*angle vector, and back (rodrigues)
+function rotLog(R) {
+  const c = Math.max(-1, Math.min(1, (R[0][0] + R[1][1] + R[2][2] - 1) / 2)), th = Math.acos(c);
+  if (th < 1e-9) return [0, 0, 0];
+  const k = th / (2 * Math.sin(th));
+  return [(R[2][1] - R[1][2]) * k, (R[0][2] - R[2][0]) * k, (R[1][0] - R[0][1]) * k];
+}
+// where the camera is probably pointing now: last pose moved on at the current turning speed
+function trkPredictM(now) {
+  if (!trk.vel || !trk.Rc) return trk.M;
+  const dt = Math.min(250, now - trk.lastT), Rp = mm(rodrigues(trk.vel.map(x => x * dt)), trk.Rc);
+  return mm(tr3(Rp), trk.key.R);
+}
+function trkTrack(g, cam, Mp = trk.M, S = TRK_SEARCH) {
+  const key = trk.key, A = [], B = [], m = TRK_PH + TRK_SEARCH + 2;
+  let inside = 0;
+  for (const p of key.patches) {
+    const pr = trkPix(cam, mul(Mp, p.ray));
+    if (!pr) continue;
+    if (pr[0] > m && pr[1] > m && pr[0] < cam.tw - m && pr[1] < cam.th - m) inside++;
+    const q = matchPatch(g, cam, p, pr[0], pr[1], S);
+    if (q) { A.push(p.ray); B.push(trkRay(cam, q[0], q[1])); }
+  }
+  if (A.length < 4) return null;
+  let M = fitRotation(A, B, Mp); if (!M) return null;
+  // drop moving things (cars, people, swaying branches) and refit
+  const res = A.map((a, i) => angBetween(mul(M, a), B[i])), lim = Math.max(0.15, 3 * median(res));
+  const A2 = A.filter((_, i) => res[i] <= lim), B2 = B.filter((_, i) => res[i] <= lim);
+  if (A2.length < 5) return null;
+  M = fitRotation(A2, B2, M); if (!M) return null;
+  return { M, nIn: A2.length, inside };
+}
+function latestSensor() { const o = state.orient[state.orient.length - 1]; return o ? o.R : null; }
+function trkLock(body, off, g, cam, Rs) {
+  const wasTracking = trk.st === "track";
+  const key = makeKey(g, cam, mm(Rb(off), Rs));
+  // only sky in the picture: nothing to follow the turn with. The compass correction is still worth keeping.
+  if (key.patches.length < 6) {
+    trk.fail = { t: Date.now(), name: body.name, icon: body.icon };
+    if (!wasTracking) { state.sess = { off, phi: null, t: Date.now(), name: body.name, how: body.key + "-live", pos: [state.pos.lat, state.pos.lon] }; updateSessChip(); }
+    return;
+  }
+  trk.key = key; trk.M = I3(); trk.Rc = key.R; trk.vel = null; trk.segs = 0; trk.lastT = performance.now();
+  trk.fail = null;
+  trk.st = "track";
+  trk.lock = { name: body.name, key: body.key, t: Date.now(), off, R: trk.key.R, elSen: elevOf(mul(Rs, FWD)) };
+  state.sess = { off, phi: null, t: Date.now(), name: body.name, how: body.key + "-live", pos: [state.pos.lat, state.pos.lon] };
+  updateSessChip();
+  if (!wasTracking) { try { navigator.vibrate && navigator.vibrate(120); } catch (e) {} toast(`${body.icon} נעול על ${body.name}. סובב לאט אל המטרה וצלם`); }
+}
+function trkLost() { trk.st = "lost"; trk.key = null; updateSkyChip(); }
+// sun / moon in the live picture, near the middle -> lock (also refreshes the lock whenever it is seen again)
+// the phone is being held still: the averaged sensor reading then matches the current picture
+function sensorSteady(ms = 700, maxDeg = 1.0) {
+  const now = performance.now(), rec = state.orient.filter(o => now - o.t < ms);
+  if (rec.length < 5) return false;
+  const f0 = mul(rec[rec.length - 1].R, FWD);
+  if (!rec.every(o => angBetween(mul(o.R, FWD), f0) < maxDeg)) return false;
+  return !(trk.st === "track" && trk.vel && Math.hypot(...trk.vel) * 1000 * R2D > 2);
+}
+function trkDetect(v) {
+  if (!sensorSteady()) return;
+  const Rs = averagedRotation(); if (!Rs || !state.pos) return;
+  const shot = { R: Rs, w: v.videoWidth, h: v.videoHeight, t: Date.now(), pos: state.pos };
+  for (const b of skyBodies(Date.now(), state.pos.lat, state.pos.lon)) {
+    const s = detectSun(shot, b, v); if (!s) continue;
+    const raw = pixelRay({ ...shot, anchor: { off: 0 } }, s.u, s.v).rawBrg, off = angDiff(b.az, raw);
+    const offC = Math.atan(Math.abs(s.u - shot.w / 2) / focalPx(shot)) * R2D;
+    if (Math.abs(angDiff(off, calibOffset())) > 40 || offC > SUN_CENTER_MAX_DEG) continue;
+    const cam = trkCam(TRK_W, Math.round(TRK_W * v.videoHeight / v.videoWidth), v.videoWidth, v.videoHeight);
+    trkLock(b, off, grabGray(v, cam.tw, cam.th), cam, Rs);
+    return;
+  }
+}
+function trkFrame() {
+  requestAnimationFrame(trkFrame);
+  const v = $("video");
+  // the video is hidden (and stops updating) behind the result screen, so the turn cannot be followed there:
+  // coming back to the camera means locking again (or falling back to the compass correction)
+  if (!$("cam").classList.contains("on")) { if (trk.st === "track") trk.st = "lost"; return; }
+  if (!v.videoWidth || !state.pos) return;
+  const now = performance.now();
+  if (now - trk.lastDetect > (trk.st === "track" ? 1000 : 500)) { trk.lastDetect = now; try { trkDetect(v); } catch (e) {} updateSkyChip(); }
+  if (trk.st !== "track" || now - trk.lastT < 25) return;
+  // only genuinely new camera frames (the screen refreshes faster than the camera delivers; a repeated frame
+  // would look like "no motion" and spoil the turning-speed prediction)
+  if (v.requestVideoFrameCallback) {
+    if (!trk.rvfc) { trk.rvfc = true; const cb = () => { trk.newFrame = true; v.requestVideoFrameCallback(cb); }; v.requestVideoFrameCallback(cb); }
+    if (!trk.newFrame) return;
+    trk.newFrame = false;
+  }
+  const cam = trkCam(TRK_W, Math.round(TRK_W * v.videoHeight / v.videoWidth), v.videoWidth, v.videoHeight);
+  trkProcess(grabGray(v, cam.tw, cam.th), cam, now);
+}
+function trkProcess(g, cam, now) {
+  const Mp = trkPredictM(now);
+  let r = trkTrack(g, cam, Mp);
+  // fast turn: look wider (around the prediction, then around the last position)
+  for (const [M0, S] of [[Mp, 2 * TRK_SEARCH], [trk.M, 3 * TRK_SEARCH]]) {
+    if (r && r.nIn >= 6) break;
+    const r2 = trkTrack(g, cam, M0, S); if (r2 && (!r || r2.nIn > r.nIn)) r = r2;
+  }
+  if (!r) return trkLost();
+  const Rc = mm(trk.key.R, tr3(r.M)), dt = now - trk.lastT;
+  // sanity check against the phone's own sensors: the tilt from gravity is reliable (±1°, a little lag while
+  // turning), the compass is rough (±10° near metal). A result that disagrees is a false match: stop.
+  const Rs = latestSensor();
+  if (Rs && (Math.abs(elevOf(mul(Rc, FWD)) - elevOf(mul(Rs, FWD))) > 6 ||
+      Math.abs(angDiff(bearingOf(mul(Rc, HV)), bearingOf(mul(Rs, HV)) + (trk.lock ? trk.lock.off : 0))) > 25)) return trkLost();
+  if (trk.Rc && dt > 0) trk.vel = rotLog(mm(Rc, tr3(trk.Rc))).map(x => x / dt);
+  trk.M = r.M; trk.nIn = r.nIn; trk.lastT = now; trk.Rc = Rc;
+  // scenery leaving the frame: start a new key frame from here (the chain continues)
+  const nK = trk.key.patches.length;
+  if (r.inside < 0.75 * nK || r.nIn < Math.max(Math.min(9, 0.8 * nK), 0.6 * nK)) {
+    const k = makeKey(g, cam, trk.Rc);
+    if (k.patches.length < 6) return trkLost();
+    trk.key = k; trk.M = I3(); trk.segs++;
+  }
+}
+// the turn measured by the camera since the lock, and the heading correction it gives for a photo taken now
+function trkShotFix(Rshot) {
+  if (trk.st !== "track" || performance.now() - trk.lastT > 400 || !trk.lock || !state.pos) return null;
+  if (state.sess && dist(state.sess.pos, [state.pos.lat, state.pos.lon]) > 50) return null;
+  const L = trk.lock, yawVis = angDiff(bearingOf(mul(trk.Rc, HV)), bearingOf(mul(L.R, HV)));
+  // the same camera also measured the up/down tilt change, which the phone's gravity sensor knows exactly:
+  // their ratio tells how far off the assumed field of view is, and corrects the turn angle
+  const dElVis = elevOf(mul(trk.Rc, FWD)) - elevOf(mul(L.R, FWD)), dElSen = elevOf(mul(Rshot, FWD)) - L.elSen;
+  const ratio = Math.abs(dElSen) >= 8 ? dElVis / dElSen : null;
+  const useRatio = ratio && ratio > 0.88 && ratio < 1.12;
+  const yaw = useRatio ? yawVis / ratio : yawVis;
+  const trueB = bearingOf(mul(L.R, HV)) + yaw;
+  if (useRatio) { const a = loadFScale().concat({ v: +(fScale() * ratio).toFixed(4), t: Date.now() }).slice(-15); try { localStorage.setItem(FSCALE_KEY, JSON.stringify(a)); } catch (e) {} }
+  return { off: +angDiff(trueB, bearingOf(mul(Rshot, HV))).toFixed(2), yaw: +yaw.toFixed(2), yawVis: +yawVis.toFixed(2), ratio: ratio ? +ratio.toFixed(4) : null, dElSen: +dElSen.toFixed(1),
+    segs: trk.segs, nIn: trk.nIn, ageS: Math.round((Date.now() - L.t) / 1000), name: L.name, from: L.key + "-live", fScale: +fScale().toFixed(4) };
+}
+function updateSkyChip() {
+  const ch = $("chipSky"); if (!ch) return;
+  updateSessChip();
+  if (trk.st === "track") { ch.style.display = ""; ch.className = "chip ok"; ch.textContent = `🎯 נעול על ${trk.lock.name} · עוקב אחרי הסיבוב`; return; }
+  if (trk.fail && Date.now() - trk.fail.t < 3000) { ch.style.display = ""; ch.className = "chip bad"; ch.textContent = `${trk.fail.icon} רואה את ${trk.fail.name}. הורד מעט את הטלפון כך ש${trk.fail.name} למעלה במסך והשטח למטה`; return; }
+  const Rs = averagedRotation();
+  if (!Rs || !state.pos) { ch.style.display = "none"; return; }
+  const b = skyBodies(Date.now(), state.pos.lat, state.pos.lon).filter(x => x.el > 2).sort((x, y) => (x.key === "sun" ? -1 : 1))[0];
+  if (!b) { ch.style.display = trk.st === "lost" ? "" : "none"; ch.className = "chip"; ch.textContent = "המעקב אבד. הכיוון לפי התיקון האחרון"; return; }
+  // a high sun/moon goes in the upper part of the picture, so the ground (needed to follow the turn) is in it too
+  const high = b.el > 22, f = mul(Rs, FWD), dA = angDiff(b.az, bearingOf(f) + calibOffset()), dE = (high ? Math.max(0, b.el - 28) : b.el) - elevOf(f);
+  const dir = [Math.abs(dA) > 8 ? (dA > 0 ? "ימינה" : "שמאלה") : "", Math.abs(dE) > 10 ? (dE > 0 ? "למעלה" : "למטה") : ""].filter(Boolean).join(" ו");
+  ch.style.display = ""; ch.className = "chip";
+  ch.textContent = `${trk.st === "lost" ? "המעקב אבד. " : ""}${b.icon} לנעילה כוון אל ${b.name}${high ? " (למעלה במסך, השטח למטה)" : ""}${dir ? " · " + dir : ""}`;
+}
+requestAnimationFrame(trkFrame);
 
 $("anchorBtn").onclick = () => {
   if (!state.shot) return;
@@ -1293,7 +1559,7 @@ function drawCandPins() {
 }
 
 // ---------- field log: every shot is kept on the phone so it can be sent for analysis ----------
-const APP_VER = "14";
+const APP_VER = "15";
 const LOG_KEY = "pl_log_v1", LOG_MAX = 40;
 state.log = [];
 try { state.log = JSON.parse(localStorage.getItem(LOG_KEY) || "[]"); } catch (e) {}
