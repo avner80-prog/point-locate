@@ -339,7 +339,9 @@ $("shoot").onclick = () => {
   c.width = v.videoWidth; c.height = v.videoHeight;
   c.getContext("2d").drawImage(v, 0, 0);
   const oriSamples = state.orient.filter(o => performance.now() - o.t < 800).length;
-  startResult({ R, Rrel: averagedRotation(state.orientRel), t: Date.now(), pos: { ...state.pos }, w: c.width, h: c.height, oriSamples });
+  const nowP = performance.now(), lastRel = state.orientRel[state.orientRel.length - 1];
+  const relSamples = state.orientRel.filter(o => nowP - o.t < 800).length, relAgeMs = lastRel ? Math.round(nowP - lastRel.t) : null;
+  startResult({ R, Rrel: averagedRotation(state.orientRel), t: Date.now(), pos: { ...state.pos }, w: c.width, h: c.height, oriSamples, relSamples, relAgeMs });
 };
 $("back").onclick = () => { state.shot = null; show(new URLSearchParams(location.search).has("sim") ? "sim" : "cam"); };
 
@@ -879,10 +881,14 @@ function setAnchorBrg(u, v, trueBrg, d, name, how, ll) {
 // turn about the vertical (phi). An anchored photo tells us phi; later photos get their heading as
 // gyro heading + phi, independent of the magnetic compass. Gyro drift is small over minutes; we stop after SESS_MAX.
 const SESS_MAX_MS = 15 * 60e3, HV = [0, 1, -1];   // HV: a device direction that is never vertical in normal use
+// Field test v12 (13:29-13:31): sun anchor dead-centre, then 3 shots. Carried by the gyro the heading was off by
+// -4.8/+8.0/+5.1°, while the compass + the sun's correction would have been -1.2/+0.2/-0.9°. On this phone the
+// "relative" (gyro) stream tracked turns worse than the compass did. So the session now carries the compass
+// correction measured on the anchor; the gyro estimate is only logged (gyroOff) to keep comparing.
 function startSession(sh, name, how) {
-  if (!sh.Rrel || how === "gyro") return;
-  const trueB = bearingOf(mul(sh.R, HV)) + sh.anchor.off, relB = bearingOf(mul(sh.Rrel, HV));
-  state.sess = { phi: angDiff(trueB, relB), t: Date.now(), name, how, pos: [sh.pos.lat, sh.pos.lon] };
+  if (how === "carry") return;
+  const trueB = bearingOf(mul(sh.R, HV)) + sh.anchor.off;
+  state.sess = { off: sh.anchor.off, phi: sh.Rrel ? angDiff(trueB, bearingOf(mul(sh.Rrel, HV))) : null, t: Date.now(), name, how, pos: [sh.pos.lat, sh.pos.lon] };
   updateSessChip();
 }
 function sessFresh(pos) {
@@ -890,9 +896,10 @@ function sessFresh(pos) {
   return s && Date.now() - s.t < SESS_MAX_MS && dist(s.pos, [pos.lat, pos.lon]) < 300;
 }
 function applySession(sh) {
-  if (sh.anchor || !sh.Rrel || !sessFresh(sh.pos)) return;
-  const s = state.sess, trueB = bearingOf(mul(sh.Rrel, HV)) + s.phi;
-  sh.anchor = { how: "gyro", name: s.name, from: s.how, ageS: Math.round((Date.now() - s.t) / 1000), off: +angDiff(trueB, bearingOf(mul(sh.R, HV))).toFixed(2), fix: 0 };
+  if (sh.anchor || !sessFresh(sh.pos)) return;
+  const s = state.sess;
+  const gyroOff = sh.Rrel && s.phi != null ? +angDiff(bearingOf(mul(sh.Rrel, HV)) + s.phi, bearingOf(mul(sh.R, HV))).toFixed(2) : null;
+  sh.anchor = { how: "carry", name: s.name, from: s.how, ageS: Math.round((Date.now() - s.t) / 1000), off: s.off, gyroOff, fix: 0 };
   sh.anchor.fix = +angDiff(sh.anchor.off, calibOffset()).toFixed(1);
   $("anchorBtn").classList.add("on");
 }
@@ -962,7 +969,7 @@ function detectSun(shot) {
   return { u: cx * k, v: cy * k, az: sun.az, el: sun.el };
 }
 function autoSunAnchor(sh) {
-  if (sh.anchor && sh.anchor.how !== "gyro") return;
+  if (sh.anchor && sh.anchor.how !== "carry") return;
   const s = detectSun(sh);
   if (!s) return;
   const fixAbs = angDiff(s.az, pixelRay(sh, s.u, s.v).brg);
@@ -1252,7 +1259,7 @@ function drawCandPins() {
 }
 
 // ---------- field log: every shot is kept on the phone so it can be sent for analysis ----------
-const APP_VER = "12";
+const APP_VER = "13";
 const LOG_KEY = "pl_log_v1", LOG_MAX = 40;
 state.log = [];
 try { state.log = JSON.parse(localStorage.getItem(LOG_KEY) || "[]"); } catch (e) {}
@@ -1275,7 +1282,7 @@ function ensureLog(sh) {
   const c = pixelRay(sh, sh.w / 2, sh.h / 2), raw = bearingOf(mul(sh.R, [0, 0, -1]));
   sh.log = { id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6), t: new Date().toISOString(), ver: APP_VER, sim: !!sh.sim, pos: { lat: r6(sh.pos.lat), lon: r6(sh.pos.lon), acc: Math.round(sh.pos.acc || 0) },
     img: { w: sh.w, h: sh.h }, centerBrg: r1(c.brg), centerRaw: r1(raw), centerElev: r1(c.elev), calib: r1(calibOffset()), oriSamples: sh.oriSamples || null,
-    relBrg: sh.Rrel ? r1(bearingOf(mul(sh.Rrel, HV))) : null, absBrgHV: r1(bearingOf(mul(sh.R, HV))), cam: state.camInfo || null, thumb: thumbOf($("photo")) };
+    relBrg: sh.Rrel ? r1(bearingOf(mul(sh.Rrel, HV))) : null, absBrgHV: r1(bearingOf(mul(sh.R, HV))), relSamples: sh.relSamples ?? null, relAgeMs: sh.relAgeMs ?? null, cam: state.camInfo || null, thumb: thumbOf($("photo")) };
   state.log.push(sh.log);
   if (state.log.length > LOG_MAX) state.log.shift();
   return sh.log;
