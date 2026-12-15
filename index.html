@@ -48,6 +48,17 @@
   #photoHint{position:absolute;bottom:8px;left:0;right:0;text-align:center;pointer-events:none}
   #photoHint span{background:#000b;padding:6px 12px;border-radius:999px;font-size:14px}
   #tapMark{position:absolute;width:22px;height:22px;margin:-11px 0 0 -11px;border:3px solid var(--accent);border-radius:50%;box-shadow:0 0 0 2px #000a;display:none;pointer-events:none}
+  #overlay{position:absolute;inset:0;pointer-events:none}
+  .lm{position:absolute;pointer-events:auto;transform-origin:0 0;background:none;border:0;padding:0;margin:0;display:block;width:0;height:0;overflow:visible}
+  .lm i{position:absolute;left:-5px;top:-5px;width:10px;height:10px;border-radius:50%;background:#ffd23f;box-shadow:0 0 0 2px #000a}
+  .lm span{position:absolute;left:-60px;bottom:8px;width:120px;text-align:center;font-size:11px;line-height:1.2;color:#fff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .lm span{background:#000b;border-radius:6px;padding:2px 4px;width:auto;max-width:120px;left:50%;transform:translateX(-50%)}
+  #anchorMark{position:absolute;display:none;pointer-events:none;transform-origin:0 0;width:0;height:0;overflow:visible;font-size:0}
+  #anchorMark::before{content:"⚓";position:absolute;left:-12px;top:-12px;width:24px;height:24px;border-radius:50%;background:#2fbf71;color:#fff;font-size:14px;line-height:24px;text-align:center;box-shadow:0 0 0 2px #000a}
+  #anchorMark.pending::before{background:#ffb020}
+  .ctrls button.on{background:#2fbf71cc}
+  #result.big-map .ctrls{flex-direction:row;bottom:auto;top:8px}
+  #result.big-map .ctrls button{width:34px;height:34px;font-size:17px}
   #back{position:absolute;top:calc(env(safe-area-inset-top) + 8px);right:8px;background:#000a;padding:8px 12px;font-size:14px}
   #sheet{position:absolute;top:46%;left:0;right:0;bottom:0;display:flex;flex-direction:column;background:var(--bg)}
   #map{position:absolute;inset:0}
@@ -113,6 +124,8 @@
   <div id="photoWrap">
     <div id="photoInner">
       <canvas id="photo"></canvas>
+      <div id="overlay"></div>
+      <div id="anchorMark">⚓</div>
       <div id="tapMark"></div>
     </div>
     <div id="photoHint"><span id="photoHintText">הגדל באצבעות, ואז הקש על המטרה</span></div>
@@ -121,6 +134,8 @@
       <button id="zIn" aria-label="הגדל">＋</button>
       <button id="zOut" aria-label="הקטן">－</button>
       <button id="photoBig" aria-label="תמונה גדולה">⤢</button>
+      <button id="anchorBtn" aria-label="עוגן: נעל את הכיוון לפי משהו מוכר">⚓</button>
+      <button id="lblBtn" class="on" aria-label="הצג או הסתר תוויות">🏷</button>
     </div>
   </div>
   <div id="sheet">
@@ -318,16 +333,31 @@ $("shoot").onclick = () => {
 $("back").onclick = () => { state.shot = null; show(new URLSearchParams(location.search).has("sim") ? "sim" : "cam"); };
 
 // direction of a pixel in the captured frame (portrait), in earth coordinates
+// heading correction for this photo: an anchor (a known thing tapped in the photo) beats the compass calibration
+function shotOff(shot) { return shot && shot.anchor ? shot.anchor.off : calibOffset(); }
+function focalPx(shot) { return (Math.max(shot.w, shot.h) / 2) / Math.tan(FOV_LONG_DEG / 2 * D2R); }
 function pixelRay(shot, u, v) {
-  const f = (Math.max(shot.w, shot.h) / 2) / Math.tan(FOV_LONG_DEG / 2 * D2R);
+  const f = focalPx(shot);
   const dev = [(u - shot.w / 2) / f, (shot.h / 2 - v) / f, -1];
   const e = mul(shot.R, dev);
-  return { brg: (bearingOf(e) + calibOffset() + 360) % 360, rawBrg: bearingOf(e), elev: elevOf(e) };
+  return { brg: (bearingOf(e) + shotOff(shot) + 360) % 360, rawBrg: bearingOf(e), elev: elevOf(e) };
+}
+// the reverse: where in the photo a place on the map should appear (null if outside the frame)
+function projectLL(shot, ll, h) {
+  const me = [shot.pos.lat, shot.pos.lon], d = dist(me, ll);
+  const h0 = demAt(me[0], me[1]) + EYE_H, ht = demAt(ll[0], ll[1]) + h - d * d * CURV;
+  const el = isFinite(h0) && isFinite(ht) ? Math.atan2(ht - h0, d) : 0;
+  const rb = (brg(me, ll) - shotOff(shot)) * D2R;
+  const v = [Math.sin(rb) * Math.cos(el), Math.cos(rb) * Math.cos(el), Math.sin(el)];
+  const R = shot.R, dev = [0, 1, 2].map(j => R[0][j] * v[0] + R[1][j] * v[1] + R[2][j] * v[2]);   // Rᵀ·v
+  if (dev[2] > -0.05) return null;   // behind the camera
+  const f = focalPx(shot), u = shot.w / 2 + f * dev[0] / -dev[2], vv = shot.h / 2 - f * dev[1] / -dev[2];
+  return u < 0 || vv < 0 || u > shot.w || vv > shot.h ? null : { u, v: vv };
 }
 
 function startResult(shot) {
-  state.shot = shot; state.feats = null; state.cands = []; state.sel = null; state.tap = null;
-  $("tapMark").style.display = "none"; $("cands").innerHTML = ""; $("detail").style.display = "none";
+  state.shot = shot; state.feats = null; state.cands = []; state.sel = null; state.tap = null; state.anchorStep = null;
+  $("tapMark").style.display = "none"; $("anchorMark").style.display = "none"; $("overlay").innerHTML = ""; $("anchorBtn").classList.remove("on"); $("cands").innerHTML = ""; $("detail").style.display = "none";
   $("photoHintText").textContent = "הגדל באצבעות, ואז הקש על המטרה";
   resetZoom();
   $("result").classList.remove("big-map", "big-photo"); $("mapBig").textContent = "⤢ מפה";   // new photo: photo first
@@ -344,6 +374,7 @@ function startResult(shot) {
     const nb = feats.filter(f => f.poly).length;
     $("status").textContent = feats.length ? `יש במפה ${nb} מבנים ו-${feats.length - nb} מקומות נוספים בכיוון הצילום. הקש על התמונה.` : "לא נמצאו מקומות במפה בכיוון הזה.";
     if (state.tap) runTap(state.tap.u, state.tap.v);
+    drawOverlay();
   }).catch(err => { if (state.shot === shot) $("status").textContent = "לא הצלחתי לטעון את המפה: " + err.message; });
 }
 
@@ -678,6 +709,8 @@ function applyZoom() {
   zoom.ty = Math.min(0, Math.max(H - H * zoom.z, zoom.ty));
   $("photoInner").style.transform = `translate(${zoom.tx}px,${zoom.ty}px) scale(${zoom.z})`;
   $("tapMark").style.transform = `scale(${1 / zoom.z})`;
+  $("anchorMark").style.transform = `scale(${1 / zoom.z})`;
+  document.querySelectorAll("#overlay .lm").forEach(b => b.style.transform = `scale(${1 / zoom.z})`);
 }
 function zoomAt(newZ, cx, cy) {   // keep the content under (cx,cy) (relative to photoWrap) in place
   const px = (cx - zoom.tx) / zoom.z, py = (cy - zoom.ty) / zoom.z;
@@ -688,8 +721,8 @@ function zoomAt(newZ, cx, cy) {   // keep the content under (cx,cy) (relative to
 function resetZoom() { zoom.z = 1; zoom.tx = 0; zoom.ty = 0; applyZoom(); }
 $("zIn").onclick = () => { const w = $("photoWrap"); zoomAt(zoom.z * 2, w.clientWidth / 2, w.clientHeight / 2); };
 $("zOut").onclick = () => { const w = $("photoWrap"); zoomAt(zoom.z / 2, w.clientWidth / 2, w.clientHeight / 2); };
-$("photoBig").onclick = () => { $("result").classList.remove("big-map"); $("result").classList.toggle("big-photo"); setTimeout(() => { applyZoom(); state.map && state.map.invalidateSize(); }, 220); };
-$("mapBig").onclick = () => { $("result").classList.remove("big-photo"); $("result").classList.toggle("big-map"); $("mapBig").textContent = $("result").classList.contains("big-map") ? "⤡ מפה" : "⤢ מפה"; for (const t of [220, 450]) setTimeout(() => { if (state.map) { state.map.invalidateSize(); refreshTiles(); } }, t); };
+$("photoBig").onclick = () => { $("result").classList.remove("big-map"); $("result").classList.toggle("big-photo"); for (const t of [220, 450]) setTimeout(() => { relayoutPhoto(); state.map && state.map.invalidateSize(); }, t); };
+$("mapBig").onclick = () => { $("result").classList.remove("big-photo"); $("result").classList.toggle("big-map"); $("mapBig").textContent = $("result").classList.contains("big-map") ? "⤡ מפה" : "⤢ מפה"; for (const t of [220, 450]) setTimeout(() => { relayoutPhoto(); if (state.map) { state.map.invalidateSize(); refreshTiles(); } }, t); };
 
 $("mapNorth").onclick = () => {
   state.mapMode = MODE_NEXT[state.mapMode] || "live";
@@ -756,6 +789,7 @@ function tapPhoto(clientX, clientY) {
   const ox = (r.width - c.width * scale) / 2, oy = (r.height - c.height * scale) / 2;
   const u = (clientX - r.left - ox) / scale, v = (clientY - r.top - oy) / scale;
   if (u < 0 || v < 0 || u > c.width || v > c.height) return;
+  if (anchorTap(u, v)) return;   // this tap was part of setting an anchor, not the target
   placeTapMark(u, v);
   // first tap on this photo: open the map large (field test 3: the small map was hard to work with).
   // Later taps keep whatever layout the user chose.
@@ -764,11 +798,98 @@ function tapPhoto(clientX, clientY) {
   $("photoHintText").textContent = "אפשר להקיש שוב כדי לתקן";
   runTap(u, v);
 }
-// marker lives inside the zoomed layer, in un-zoomed coordinates
-function placeTapMark(u, v) {
+// markers live inside the zoomed layer, in un-zoomed coordinates
+function photoToLayer(u, v) {
   const c = $("photo"), W = $("photoInner").clientWidth, H = $("photoInner").clientHeight;
   const s0 = Math.min(W / c.width, H / c.height), ox = (W - c.width * s0) / 2, oy = (H - c.height * s0) / 2;
-  const m = $("tapMark"); m.style.left = (ox + u * s0) + "px"; m.style.top = (oy + v * s0) + "px"; m.style.display = "block";
+  return [ox + u * s0, oy + v * s0];
+}
+function placeAt(el, u, v) { const [x, y] = photoToLayer(u, v); el.style.left = x + "px"; el.style.top = y + "px"; }
+function placeTapMark(u, v) { const m = $("tapMark"); placeAt(m, u, v); m.style.display = "block"; }
+// after the photo area changes size, put the markers back on the right pixels
+function relayoutPhoto() {
+  applyZoom();
+  if (state.tap) placeTapMark(state.tap.u, state.tap.v);
+  if (state.shot && state.shot.anchor) placeAt($("anchorMark"), state.shot.anchor.u, state.shot.anchor.v);
+  drawOverlay();
+}
+
+// ---------- anchors: fix this photo's heading from one known thing in it ----------
+// Inside one photo the angles between pixels are exact to ~0.1°; only the photo's overall heading comes from
+// the compass (2-3° even after calibration, field tests 2026-12-15). One known thing in the photo fixes it.
+// Two ways: tap a label (a mapped landmark the app projected onto the photo) and then where it really is,
+// or (anywhere, also open country) tap something in the photo and then the same thing on the satellite map.
+state.anchorStep = null;   // null | {kind:"label", f} (waiting for photo tap) | {kind:"photo"} | {kind:"map", u, v}
+function hint(t) { $("photoHintText").textContent = t; }
+function anchorTap(u, v) {
+  const s = state.anchorStep;
+  if (!s) return false;
+  if (s.kind === "label") { setAnchor(u, v, s.f.ll, s.f.name || s.f.type, "label"); return true; }
+  if (s.kind === "photo") {
+    state.anchorStep = { kind: "map", u, v };
+    const m = $("anchorMark"); placeAt(m, u, v); m.style.display = "block"; m.classList.add("pending");
+    if (!$("result").classList.contains("big-map")) $("mapBig").click();
+    hint("עכשיו הקש על אותו דבר במפה");
+    toast("עכשיו הקש על אותו דבר במפה");
+    return true;
+  }
+  return false;
+}
+function setAnchor(u, v, ll, name, how) {
+  const sh = state.shot, me = [sh.pos.lat, sh.pos.lon], d = dist(me, ll);
+  state.anchorStep = null;
+  if (d < 120) { toast("העוגן קרוב מדי (פחות מ-120 מ'), טעות ה-GPS תעקם את הכיוון. בחר משהו רחוק יותר."); hint("הקש על המטרה"); $("anchorMark").style.display = "none"; return; }
+  const raw = pixelRay(sh, u, v).rawBrg, off = angDiff(brg(me, ll), raw);
+  const fix = angDiff(off, shotOff(sh));
+  sh.anchor = { u, v, lat: r6(ll[0]), lon: r6(ll[1]), d: Math.round(d), name, how, off: +off.toFixed(2), fix: +fix.toFixed(1) };
+  const m = $("anchorMark"); placeAt(m, u, v); m.style.display = "block"; m.classList.remove("pending");
+  // also teaches the compass calibration for the next photos (far anchors only: GPS error)
+  if (d >= 250) addCalibSample(off);
+  if (sh.log) { sh.log.anchor = sh.anchor; markDirty(sh.log); saveLog(); }
+  drawOverlay();
+  if (state.tap) runTap(state.tap.u, state.tap.v);
+  hint(state.tap ? "הכיוון ננעל לפי העוגן" : "הכיוון ננעל. עכשיו הקש על המטרה");
+  toast(`עוגן: ${name || "נקודה במפה"} · תיקון כיוון ${fix > 0 ? "+" : ""}${fix.toFixed(1)}°`);
+  $("anchorBtn").classList.add("on");
+}
+$("anchorBtn").onclick = () => {
+  if (!state.shot) return;
+  if (state.anchorStep) { state.anchorStep = null; $("anchorMark").style.display = state.shot.anchor ? "block" : "none"; hint("בוטל"); return; }
+  state.anchorStep = { kind: "photo" };
+  hint("עוגן: הקש בתמונה על משהו שתזהה גם במפה, או על תווית");
+  toast("הקש בתמונה על משהו שתזהה גם במפה (בית בודד, עיקול בדרך, עץ, עמוד). או הקש על אחת התוויות.");
+};
+$("lblBtn").onclick = () => { state.showLabels = !state.showLabels; $("lblBtn").classList.toggle("on", state.showLabels); drawOverlay(); };
+state.showLabels = true;
+
+// mapped landmarks drawn where they should appear in the photo (with the current heading)
+function overlayHeight(f) { return ["tower", "water_tower", "mast"].includes(f.t.man_made) ? 15 : f.t.natural === "peak" ? 0 : f.poly ? 5 : 4; }
+function drawOverlay() {
+  const box = $("overlay"); box.innerHTML = "";
+  const sh = state.shot;
+  if (!sh || !state.feats || !state.showLabels) return;
+  const cand = state.feats.filter(f => (f.w >= 2 || f.name) && f.d >= 150 && f.d <= SEARCH_M);
+  cand.sort((a, b) => b.w - a.w || a.d - b.d);
+  const placed = [];
+  for (const f of cand) {
+    if (placed.length >= 12) break;
+    const vis = visMargin([sh.pos.lat, sh.pos.lon], f.ll, overlayHeight(f) + 2);
+    if (vis != null && vis < -0.3) continue;   // hidden behind a hill
+    const p = projectLL(sh, f.ll, overlayHeight(f));
+    if (!p || placed.some(q => Math.abs(q.u - p.u) < sh.w * 0.07 && Math.abs(q.v - p.v) < sh.h * 0.03)) continue;
+    placed.push(p);
+    const b = document.createElement("button");
+    b.className = "lm"; b.innerHTML = '<i></i><span></span>';
+    b.querySelector("span").textContent = (f.name || f.type).slice(0, 22);
+    placeAt(b, p.u, p.v);
+    b.style.transform = `scale(${1 / zoom.z})`;
+    b.onclick = ev => {
+      ev.stopPropagation();
+      state.anchorStep = { kind: "label", f };
+      hint(`הקש איפה "${(f.name || f.type).slice(0, 20)}" באמת נמצא בתמונה`);
+    };
+    box.appendChild(b);
+  }
 }
 
 function runTap(u, v) {
@@ -873,6 +994,7 @@ function initMap() {
     state.map.on("click", e => {
       if (!state.shot) return;
       const ll = [e.latlng.lat, e.latlng.lng], me = [state.shot.pos.lat, state.shot.pos.lon];
+      if (state.anchorStep && state.anchorStep.kind === "map") { setAnchor(state.anchorStep.u, state.anchorStep.v, ll, "", "map"); return; }
       const xy = makeProj(me[0], me[1]).fwd(ll[0], ll[1]);
       const feats = state.feats || [];
       const inside = feats.find(f => f.poly && pointInPoly(xy, f.poly));
@@ -983,7 +1105,7 @@ function drawCandPins() {
 }
 
 // ---------- field log: every shot is kept on the phone so it can be sent for analysis ----------
-const APP_VER = "8";
+const APP_VER = "9";
 const LOG_KEY = "pl_log_v1", LOG_MAX = 40;
 state.log = [];
 try { state.log = JSON.parse(localStorage.getItem(LOG_KEY) || "[]"); } catch (e) {}
@@ -1012,6 +1134,7 @@ function logTap(u, v, ray) {
   }
   sh.log.tap = { u: Math.round(u), v: Math.round(v), brg: r1(ray.brg), rawBrg: r1(ray.rawBrg), elev: r1(ray.elev) };
   sh.log.dem = !!state.dem;
+  sh.log.anchor = sh.anchor || null;
   sh.log.cands = state.cands.map(c => ({ name: c.name, type: c.type, lat: r6(c.ll[0]), lon: r6(c.ll[1]), d: Math.round(c.d), b: r1(c.b), k: c.k, off: c.off, vis: c.vis == null ? null : +c.vis.toFixed(2), score: +c.score.toFixed(3) }));
   sh.log.chosen = null; sh.log.confirmed = false;
   markDirty(sh.log);
